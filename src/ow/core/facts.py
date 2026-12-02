@@ -29,6 +29,16 @@ class RepoFacts:
     modified: tuple[str, ...]
     untracked: tuple[str, ...]
     problem: str | None
+    # The upstream the branch config names while `refs/remotes/<upstream>` does not
+    # exist yet: the branch is not pushed. `upstream` is None then, so no recipe
+    # fetches or replays a ref that is not there.
+    unpushed_upstream: str | None = None
+    # The base a plugin read off the branch name (`origin/17.0` for `17.0-hotfix`), set only
+    # when the branch has no `ow-base`; `base` then holds it rather than the default.
+    inferred_base: str | None = None
+    # `branch.<b>.merge` is not configured: `upstream` or `unpushed_upstream` name `origin/<b>`,
+    # the upstream `ow rebase` pre-sets as it does for a branch ow created and never pushed.
+    upstream_unset: bool = False
 
 
 # Operations to detect, in priority order (first one present wins), as
@@ -106,7 +116,7 @@ def gather_facts(location) -> RepoFacts:
             branch=None,
             upstream=None,
             upstream_ab=None,
-            base=explicit_base or default_base,
+            base=location.base,
             default_base=default_base,
             explicit_base=explicit_base,
             operation=None,
@@ -160,8 +170,15 @@ def gather_facts(location) -> RepoFacts:
     # The worktree has no remotes of its own; they live in the bare.
     remotes_output = git.read(["git", "-C", str(bare), "remote"], check=True)
     remotes = tuple(remotes_output.split("\n")) if remotes_output else ()
-    upstream = _upstream(path, branch) if branch is not None else None
+    config = _branch_config(path, branch) if branch is not None else {}
+    upstream = _configured_upstream(config)
+    upstream_unset = branch is not None and "merge" not in config and "origin" in remotes
+    if upstream_unset:
+        upstream = f"origin/{branch}"
     upstream_ab = _upstream_ab(path, upstream) if upstream is not None else None
+    unpushed_upstream = None
+    if upstream is not None and upstream_ab is None:
+        upstream, unpushed_upstream = None, upstream
     operation = operation_in_progress(path)
     return RepoFacts(
         name=name,
@@ -172,18 +189,21 @@ def gather_facts(location) -> RepoFacts:
         branch=branch,
         upstream=upstream,
         upstream_ab=upstream_ab,
-        base=explicit_base or default_base,
+        base=location.base,
         default_base=default_base,
         explicit_base=explicit_base,
         operation=operation,
         modified=tuple(modified),
         untracked=tuple(untracked),
         problem=problem,
+        unpushed_upstream=unpushed_upstream,
+        inferred_base=location.inferred_base,
+        upstream_unset=upstream_unset,
     )
 
 
-def _upstream(path: Path, branch: str) -> str | None:
-    """`<remote>/<branch>` from the branch's config, or None when it tracks no remote branch.
+def _branch_config(path: Path, branch: str) -> dict[str, str]:
+    """The `branch.<b>.*` keys of the branch's config, by key without the prefix.
 
     ow writes `branch.<b>.remote` and `merge` itself: without a refspec, `git status`
     reports no upstream, so the config is the one source. One `git config` read covers both.
@@ -195,8 +215,13 @@ def _upstream(path: Path, branch: str) -> str | None:
         key, _, value = line.partition(" ")
         if key.startswith(prefix):
             values[key[len(prefix):]] = value
-    remote = values.get("remote")
-    merge = values.get("merge", "")
+    return values
+
+
+def _configured_upstream(config: dict[str, str]) -> str | None:
+    """`<remote>/<branch>` from the branch's config, or None when it tracks no remote branch."""
+    remote = config.get("remote")
+    merge = config.get("merge", "")
     if not remote or remote == "." or not merge.startswith("refs/heads/"):
         return None
     return f"{remote}/{merge[len('refs/heads/'):]}"

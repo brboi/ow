@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from ow.core import git, stacks
+from ow.core import bases, git, index, stacks
 from ow.core.config import (
     Layer,
+    as_int,
     read_global,
     read_multi_config,
     read_workspace_config,
@@ -79,32 +80,6 @@ def global_settings(plugins: Plugins) -> dict[str, object]:
     return values
 
 
-def _workspace_repo_dirs(root: Path, *, is_stack: bool) -> list[tuple[str, Path]]:
-    """Return `(repo_name, path)` pairs of git worktrees under `root` (or all sibling stacks)."""
-    roots_to_scan: list[Path]
-    if is_stack:
-        parent = root.parent.resolve()
-        stack_paths = stacks.detect_multi_workspace(parent)
-        roots_to_scan = list(stack_paths) if stack_paths else [root]
-    else:
-        roots_to_scan = [root]
-
-    found: list[tuple[str, Path]] = []
-    for scan_root in roots_to_scan:
-        for loc in derive_repos(scan_root):
-            found.append((loc.name, loc.path))
-    return found
-
-
-def workspace_plugins(root: Path, plugins: Plugins) -> tuple[Plugins, tuple[str, ...]]:
-    """`plugins` plus the trusted in-repo plugins of the workspace at `root` (every sibling stack for a stack).
-
-    The set every session on `root` goes through; the warnings name untrusted or broken plugins.
-    """
-    repo_dirs = _workspace_repo_dirs(root, is_stack=stacks.is_stack_dir(root))
-    return plugins.with_repo_plugins(repo_dirs)
-
-
 def open_session(
     workspace: str | None = None,
     *,
@@ -113,7 +88,6 @@ def open_session(
     cwd: Path | None = None,
     ignore_global: Collection[str] = (),
     ignore_workspace: Collection[str] = (),
-    discover_repo_plugins: bool = True,
 ) -> Session:
     """Open a session for a command to run.
 
@@ -175,9 +149,6 @@ def open_session(
         )
 
     is_stack = stacks.is_stack_dir(root)
-    repo_plugin_warnings: tuple[str, ...] = ()
-    if discover_repo_plugins:
-        plugins, repo_plugin_warnings = workspace_plugins(root, plugins)
 
     declared_list = plugins.settings()
     declared = {s.key: s for s in declared_list}
@@ -220,7 +191,11 @@ def open_session(
         )
         stack_layer = _EMPTY_LAYER
 
-    locations = derive_repos(root, accepted_bases)
+    def infer_base(repo: str, branch: str) -> str | None:
+        answer = plugins.first("ow_infer_base", repo=repo, branch=branch)
+        return answer if isinstance(answer, str) else None
+
+    locations = derive_repos(root, accepted_bases, infer_base=infer_base)
 
     # Callable defaults see the real repos but no settings, so resolution never
     # depends on the values it is computing.
@@ -235,7 +210,7 @@ def open_session(
 
     workspace = build_workspace(root, locations, values, is_stack=is_stack, origins=origins)
 
-    warnings = repo_plugin_warnings + _collect_warnings(
+    warnings = _collect_warnings(
         global_layer,
         workspace_layer,
         declared,
@@ -275,6 +250,23 @@ def open_session(
     )
 
 
+def other_sessions(plugins: Plugins | None, *, exclude: Collection[Path] = ()) -> Iterator[Session]:
+    """Sessions of every indexed workspace and stack but `exclude`; one that cannot be opened is skipped."""
+    if plugins is None:
+        plugins = load_plugins()
+    excluded = {path.resolve() for path in exclude}
+    for entry in index.read():
+        for path in stacks.detect_multi_workspace(entry) or (entry,):
+            if path.resolve() in excluded:
+                continue
+            try:
+                other = open_session(str(path), need_workspace=False, plugins=plugins)
+            except Exception:
+                continue
+            if other.workspace is not None:
+                yield other
+
+
 def _collect_warnings(
     global_layer: Layer,
     workspace_layer: Layer,
@@ -286,7 +278,7 @@ def _collect_warnings(
     ignore_global: Collection[str] = (),
     ignore_workspace: Collection[str] = (),
 ) -> tuple[str, ...]:
-    """One warning per config file, naming every unknown key and rejected base."""
+    """One warning per config file, naming every unknown key and rejected base; the ow 2.x/3.0.0a1 format is one note."""
     warnings = []
 
     global_parts = [
@@ -303,12 +295,18 @@ def _collect_warnings(
     if global_parts:
         warnings.append("; ".join(global_parts))
 
-    ws_parts = [
-        f"unknown setting {key} in .ow/config.toml; "
-        f"remove it with `ow config unset {key}`"
-        for key in workspace_layer.unknown
-        if key not in ignore_workspace
-    ]
+    legacy = False
+    ws_parts: list[str] = []
+    for key, value in workspace_layer.unknown.items():
+        if key in ignore_workspace:
+            continue
+        if is_legacy_key(key, value, declared):
+            legacy = True
+        else:
+            ws_parts.append(
+                f"unknown setting {key} in .ow/config.toml; "
+                f"remove it with `ow config unset {key}`"
+            )
     ws_parts += [
         _wrong_type_note(key, ".ow/config.toml", declared)
         for key in workspace_layer.wrong_type
@@ -327,14 +325,64 @@ def _collect_warnings(
             for key in stack_layer.wrong_type
             if key not in ignore_workspace
         ]
-    ws_parts += [
-        f"ignoring default base {raw} for {name} in .ow/config.toml: invalid base"
-        for name, raw in rejected_bases.items()
-    ]
+    for name, raw in rejected_bases.items():
+        if _is_legacy_base(raw):
+            legacy = True
+        else:
+            ws_parts.append(_invalid_base_note(name, raw))
+    if legacy:
+        ws_parts.insert(0, ".ow/config.toml uses the ow 2.x/3.0.0a1 format; run `ow init` to migrate it")
     if ws_parts:
         warnings.append("; ".join(ws_parts))
 
     return tuple(warnings)
+
+
+LEGACY_ROOT_KEYS = ("version", "templates")
+
+
+def _fits(value: object, expected: type) -> bool:
+    """Whether a TOML `value` has the type a setting declares (an int is not a bool)."""
+    if expected is int:
+        return as_int(value) is not None
+    if expected is list:
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+    return isinstance(value, expected) and not (expected is not bool and isinstance(value, bool))
+
+
+def vars_target(key: str, value: object, declared: Mapping[str, Any]) -> str | None:
+    """The `odoo.<name>` setting that the `[vars]` key `vars.<name>` moves to, or None.
+
+    `ow init` moves a ow 2.x `[vars]` key only when `odoo.<name>` is declared, still current
+    and of the value's type; any other `[vars]` key is an unknown key like the rest.
+    """
+    if not key.startswith("vars."):
+        return None
+    target = f"odoo.{key.removeprefix('vars.')}"
+    setting = declared.get(target)
+    if setting is None or setting.renamed_to or not _fits(value, setting.type):
+        return None
+    return target
+
+
+def is_legacy_key(key: str, value: object, declared: Mapping[str, Any]) -> bool:
+    """Whether `ow init` migrates `key`: `version`, `templates`, or a `[vars]` key it moves."""
+    return key in LEGACY_ROOT_KEYS or vars_target(key, value, declared) is not None
+
+
+def _is_legacy_base(raw: object) -> bool:
+    """Whether a rejected `[repos]` value is the ow 3.0.0a1 `<base>..<feature>` form."""
+    if not (isinstance(raw, str) and ".." in raw):
+        return False
+    try:
+        bases.split_range(raw)
+    except bases.BaseError:
+        return False
+    return True
+
+
+def _invalid_base_note(name: str, raw: object) -> str:
+    return f"ignoring default base {raw} for {name} in .ow/config.toml: invalid base"
 
 
 def _wrong_type_note(key: str, where: Path | str, declared: Mapping[str, object]) -> str:

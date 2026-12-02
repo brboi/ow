@@ -2,24 +2,29 @@
 
 from __future__ import annotations
 
+import os
 import secrets
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from pathlib import Path
 from urllib.parse import quote
 
 from ow import term
-from ow.core import config, paths
+from ow.core import config
 from ow.core.fs import atomic_write, sidecar_lock
-from ow.core.plugins import Setting, StatusInfo, hookimpl
-from ow.errors import UsageError
+from ow.core.paths import state_dir
+from ow.plugin_api import (
+    DatabaseService,
+    RepoFacts,
+    SandboxMounts,
+    Setting,
+    StatusInfo,
+    UsageError,
+    Workspace,
+    hookimpl,
+)
 from ow.plugins import _containers as containers
-from ow.specs.services import DatabaseService
-
-if TYPE_CHECKING:
-    from ow.core.facts import RepoFacts
-    from ow.core.workspace import Workspace
 
 _PG_CONTAINER = "ow-postgres"
 _PGWEB_CONTAINER = "ow-pgweb"
@@ -70,7 +75,7 @@ _SETTINGS = (
     Setting(
         key="postgres.pgweb_image",
         type=str,
-        default="sosedoff/pgweb",
+        default="sosedoff/pgweb:0.17.0",
         help="pgweb container image",
     ),
     Setting(
@@ -172,7 +177,7 @@ _PG_MIGRATOR_USER = "ow_migrator"
 
 def _admin_password() -> str:
     """The random `postgres` superuser password, generated on first use and kept in ow's state (0600)."""
-    path = paths.postgres_admin_password_file()
+    path = state_dir() / "postgres-admin-password"
 
     def read() -> str:
         try:
@@ -410,11 +415,13 @@ def ow_before_run(ws: Workspace, workspaces: Sequence[Workspace]) -> list[str] |
     try:
         containers.ensure_network(engine, _NETWORK)
         pg_state = containers.inspect_container(engine, _PG_CONTAINER)
-        if pg_state is None or pg_state.status != "running":
-            term.out(f"# postgres: starting {_PG_CONTAINER} ({cfg.image})...")
-        elif pg_state.bind_addresses.get(5432) not in (None, cfg.bind_address) or pg_state.ports.get(5432) not in (
-            None,
-            port,
+        if (
+            pg_state is not None
+            and pg_state.status == "running"
+            and (
+                pg_state.bind_addresses.get(5432) not in (None, cfg.bind_address)
+                or pg_state.ports.get(5432) not in (None, port)
+            )
         ):
             term.out(f"# postgres: recreating {_PG_CONTAINER} ({cfg.image}) on {cfg.bind_address}:{port}...")
         action = containers.ensure_container(
@@ -446,9 +453,10 @@ def ow_before_run(ws: Workspace, workspaces: Sequence[Workspace]) -> list[str] |
         safe_password = quote(cfg.password, safe="")
         db_url = f"postgres://{safe_user}:{safe_password}@{_PG_CONTAINER}:5432/postgres?sslmode=disable"
         try:
-            pgweb_state = containers.inspect_container(engine, _PGWEB_CONTAINER)
-            if pgweb_state is None or pgweb_state.status != "running":
-                term.out(f"# postgres: starting {_PGWEB_CONTAINER} ({cfg.pgweb_image})...")
+            busy = containers.first_busy_port(engine, _PGWEB_CONTAINER, (("postgres.pgweb_port", cfg.pgweb_port),))
+            if busy is not None:
+                term.warn(f"postgres: pgweb: {busy}")
+                return [note]
             containers.ensure_container(
                 engine,
                 _PGWEB_CONTAINER,
@@ -518,3 +526,21 @@ def ow_status(
             summary=summary,
         )
     ]
+
+
+_SOCKET_DIRS = (Path("/run/postgresql"), Path("/var/run/postgresql"))
+
+
+@hookimpl
+def ow_sandbox_mounts() -> SandboxMounts | None:
+    """Expose the host PostgreSQL unix-socket directories read-only (a local server Odoo may connect to)."""
+    seen: set[str] = set()
+    ro_paths: list[Path] = []
+    for candidate in _SOCKET_DIRS:
+        if not candidate.is_dir():
+            continue
+        real = os.path.realpath(candidate)
+        if real not in seen:
+            seen.add(real)
+            ro_paths.append(candidate)
+    return SandboxMounts(ro_paths=tuple(ro_paths)) if ro_paths else None

@@ -11,19 +11,68 @@ from typing import Literal
 
 from ow import term
 from ow.core import bases, git, stacks
-from ow.core.git import remotes_of
+from ow.core.git import origin_head, remotes_of
 from ow.core.paths import repos_dir
 from ow.core.plan import GitStep, OwStep, Step
 from ow.errors import UsageError
 from ow.recipes.removal import PR_REFS, branch_is_pushed, orphan_commits
+from ow.recipes.tracking import tracking_steps
 
 
-def tracking_steps(path: str, branch: str, remote: str) -> tuple[GitStep, GitStep]:
-    """The `branch.<b>.remote` and `merge` writes that make `<remote>/<b>` the upstream."""
-    return (
-        GitStep(("git", "-C", path, "config", f"branch.{branch}.remote", remote)),
-        GitStep(("git", "-C", path, "config", f"branch.{branch}.merge", f"refs/heads/{branch}")),
+def _apply(step: GitStep) -> None:
+    """Run `step` in this process (inside another step); a failure raises."""
+    result = git.run(step.argv)
+    if result.returncode != 0:
+        raise git.GitFailed(step.argv, result.returncode, result.stderr, result.stdout)
+
+
+def head_upstream_steps(
+    bare: Path,
+    branch: str,
+    head_branch: str,
+    head_remote: str | None,
+    head_url: str | None,
+) -> tuple[Step, ...]:
+    """The steps that make a PR's head branch `<head_remote>/<head_branch>` the upstream of `branch`.
+
+    The remote is added to `bare` when it has none of that name. A head branch that cannot be
+    fetched (a deleted fork) only warns: `branch` is then left without an upstream.
+    """
+    if head_remote is None:
+        term.warn(f"{bare.stem}: head repository of the PR is unknown (deleted fork?); {branch} has no upstream")
+        return ()
+    steps: list[Step] = []
+    if head_remote not in git.remotes(bare):
+        if head_url is None:
+            term.warn(f"{bare.stem}: no URL for remote {head_remote}; {branch} has no upstream")
+            return ()
+        key = f"remote.{head_remote}"
+        steps.extend(
+            (
+                GitStep(("git", "-C", str(bare), "remote", "add", head_remote, head_url)),
+                GitStep(("git", "-C", str(bare), "config", f"{key}.tagOpt", "--no-tags")),
+                GitStep(("git", "-C", str(bare), "config", "--unset-all", f"{key}.fetch")),
+            )
+        )
+    fetch = (
+        "git", "-C", str(bare), "fetch", head_remote,
+        f"+refs/heads/{head_branch}:refs/remotes/{head_remote}/{head_branch}",
     )
+
+    def _run() -> None:
+        result = git.run(fetch)
+        if result.returncode != 0:
+            reason = (result.stderr.strip().splitlines() or ["fetch failed"])[-1]
+            term.warn(
+                f"{bare.stem}: cannot fetch {head_branch} from {head_remote} ({reason}); "
+                f"{branch} has no upstream"
+            )
+            return
+        for step in tracking_steps(str(bare), branch, head_remote, head_branch):
+            _apply(step)
+
+    steps.append(OwStep(shown=git.show(fetch, None), run=_run))
+    return tuple(steps)
 
 
 def origin_has(bare: Path, branch: str) -> bool:
@@ -32,18 +81,6 @@ def origin_has(bare: Path, branch: str) -> bool:
         return git.remote_has_branch(bare, "origin", branch)
     except git.GitFailed:
         return False
-
-
-def origin_head(bare: Path) -> str | None:
-    """The branch `origin/HEAD` points at in `bare`, or None when it is unset."""
-    result = git.run(["git", "-C", str(bare), "symbolic-ref", "refs/remotes/origin/HEAD"])
-    if result.returncode != 0:
-        return None
-    ref = result.stdout.strip()
-    prefix = "refs/remotes/origin/"
-    if ref.startswith(prefix) and len(ref) > len(prefix):
-        return ref[len(prefix):]
-    return None
 
 
 def resolve_base(
@@ -223,16 +260,27 @@ def _same_sha(bare: Path, ref_a: str, ref_b: str) -> bool:
     return res_a.stdout.strip() == res_b.stdout.strip()
 
 
-def _checked_out_branches(bare: Path) -> set[str]:
-    """Local branch names currently checked out in any worktree of `bare`."""
+def _checked_out_branches(bare: Path, *, exclude: Path | None = None) -> dict[str, Path]:
+    """The local branches checked out in a worktree of `bare` (bar the one at `exclude`), with its path."""
     res = git.run(["git", "-C", str(bare), "worktree", "list", "--porcelain"])
     if res.returncode != 0:
-        return set()
-    checked: set[str] = set()
+        return {}
+    skipped = exclude.resolve() if exclude is not None else None
+    checked: dict[str, Path] = {}
+    here: Path | None = None
     for line in res.stdout.splitlines():
-        if line.startswith("branch refs/heads/"):
-            checked.add(line[len("branch refs/heads/"):])
+        if line.startswith("worktree "):
+            here = Path(line[len("worktree "):])
+        elif line.startswith("branch refs/heads/") and here is not None and here.resolve() != skipped:
+            checked[line[len("branch refs/heads/"):]] = here
     return checked
+
+
+def _refuse_checked_out(bare: Path, branch: str, *, exclude: Path | None = None) -> None:
+    """Raise `UsageError` when `branch` is checked out in a worktree of `bare` other than the one at `exclude`."""
+    path = _checked_out_branches(bare, exclude=exclude).get(branch)
+    if path is not None:
+        raise UsageError(f"{bare.stem}: branch {branch} is checked out in {git.display_path(path)}")
 
 
 def _detach_commit_step(
@@ -277,14 +325,18 @@ def add_worktree(
     fetch_ref: str | None = None,
     remote_hint: str | None = None,
     ow_pr: str | None = None,
+    head_remote: str | None = None,
+    head_url: str | None = None,
     commit: str | None = None,
-    detach: bool = False,
 ) -> tuple[Step, ...]:
     """The steps that add `worktree` to `bare` at `base`, detached or on `branch`.
 
     When `fetch_ref` is given (e.g. `refs/pull/12345/head`), fetches that ref first
-    into `refs/ow/pr/<num>` and creates a worktree from it (detached when `detach=True`
-    or `branch is None`, else on a non-colliding local branch with `ow-base` and `ow-pr`).
+    into `refs/ow/pr/<num>` and creates a worktree from it (detached when `branch is None`,
+    else on a non-colliding local branch with `ow-base` and `ow-pr`,
+    whose upstream is the PR's head branch on `head_remote`, added from `head_url` when
+    the bare lacks it). A branch created from `base` and never pushed gets `origin/<branch>`
+    as its upstream already, so a bare `git push` creates it and a bare `git pull` fails.
     When `commit` is given for a detached checkout (e.g. Runbot `base_match`), checks out
     that exact SHA with graceful fallback to `base`.
     """
@@ -303,13 +355,13 @@ def add_worktree(
     )
     if fetch_ref is not None:
         pr_remote = remote_hint or "origin"
-        pr_ref, pr_num = pr_local_ref(fetch_ref, branch)
+        pr_ref, _pr_num = pr_local_ref(fetch_ref, branch)
         steps.append(
             GitStep(
                 ("git", "-C", str(bare), "fetch", pr_remote, f"+{fetch_ref}:{pr_ref}")
             )
         )
-        if detach or branch is None:
+        if branch is None:
             steps.append(
                 GitStep(
                     ("git", "-C", str(bare), "worktree", "add", "--detach", target, pr_ref),
@@ -318,7 +370,9 @@ def add_worktree(
             )
             return tuple(steps)
 
-        local_branch, reset_existing = _resolve_pr_local_branch(bare, branch, pr_ref, pr_num, ow_pr)
+        local_branch, reset_existing = _resolve_pr_local_branch(
+            bare, branch, pr_ref, ow_pr, head_remote, remote_hint, exclude_worktree=Path(target)
+        )
         if reset_existing:
             steps.append(GitStep(("git", "-C", str(bare), "branch", "-f", local_branch, pr_ref)))
             steps.append(
@@ -341,32 +395,19 @@ def add_worktree(
             steps.append(
                 GitStep(("git", "-C", target, "config", f"branch.{local_branch}.ow-pr", ow_pr))
             )
+        steps.extend(head_upstream_steps(bare, local_branch, branch, head_remote, head_url))
         return tuple(steps)
 
-    if detach or branch is None:
+    if branch is None:
         if commit is not None:
             steps.append(_detach_commit_step(bare, target, base, fetch_remote, commit))
             return tuple(steps)
-        if branch is not None and remote_hint is not None:
-            if (remote_hint, branch) != (fetch_remote, base_branch):
-                steps.append(
-                    GitStep(
-                        (
-                            "git", "-C", str(bare), "fetch", remote_hint,
-                            f"+refs/heads/{branch}:refs/remotes/{remote_hint}/{branch}",
-                        )
-                    )
-                )
-            start_ref = f"{remote_hint}/{branch}"
-        else:
-            start_ref = base
         steps.append(
-            GitStep(
-                ("git", "-C", str(bare), "worktree", "add", "--detach", target, start_ref), live=True
-            )
+            GitStep(("git", "-C", str(bare), "worktree", "add", "--detach", target, base), live=True)
         )
         return tuple(steps)
     if git.has_ref(bare, f"refs/heads/{branch}"):
+        _refuse_checked_out(bare, branch, exclude=Path(target))
         if remote_hint is not None and (remote_hint, branch) != (fetch_remote, base_branch):
             steps.append(
                 GitStep(
@@ -431,31 +472,58 @@ def add_worktree(
                 live=True,
             )
         )
+        steps.extend(tracking_steps(target, branch, "origin"))
     steps.append(GitStep(("git", "-C", target, "config", f"branch.{branch}.ow-base", base)))
     return tuple(steps)
+
+
+def _tracks_head(bare: Path, local_branch: str, head_remote: str | None, head_branch: str) -> bool:
+    """Whether `local_branch` has `<head_remote>/<head_branch>` as its upstream."""
+    return (
+        head_remote is not None
+        and _config(bare, f"branch.{local_branch}.remote") == head_remote
+        and _config(bare, f"branch.{local_branch}.merge") == f"refs/heads/{head_branch}"
+    )
+
+
+def _pr_head_owner(ow_pr: str | None, head_remote: str | None, base_remote: str | None) -> str | None:
+    """The owner of a PR's head repository: its remote is named after a fork's owner, else the base repository's owner."""
+    if head_remote is None:
+        return None
+    if head_remote != (base_remote or "origin"):
+        return head_remote
+    return ow_pr.split("/", 1)[0] if ow_pr and "/" in ow_pr else None
 
 
 def _resolve_pr_local_branch(
     bare: Path,
     branch: str,
     pr_ref: str,
-    pr_num: str | None,
     ow_pr: str | None,
+    head_remote: str | None,
+    base_remote: str | None,
     *,
     current_branch: str | None = None,
+    exclude_worktree: Path | None = None,
 ) -> tuple[str, bool]:
-    """Return `(local_branch_name, reset_existing)` for a PR checkout without clobbering unpushed work."""
+    """Return `(local_branch_name, reset_existing)` for a PR checkout without clobbering unpushed work.
+
+    The local branch is named like the PR's head branch, as `gh pr checkout` does. A local branch
+    of that name that does not belong to this PR (not recorded as its, not at its tip, not
+    tracking its head) makes it `<head-owner>-<branch>`.
+    """
     local_branch = branch
     reset_existing = False
     if git.has_ref(bare, f"refs/heads/{local_branch}"):
-        checked_out = _checked_out_branches(bare)
+        checked_out = _checked_out_branches(bare, exclude=exclude_worktree)
         if current_branch is not None:
-            checked_out.discard(current_branch)
+            checked_out.pop(current_branch, None)
         same_pr = (
             local_branch not in checked_out
             and (
                 (ow_pr is not None and _config(bare, f"branch.{local_branch}.ow-pr") == ow_pr)
                 or _same_sha(bare, f"refs/heads/{local_branch}", pr_ref)
+                or _tracks_head(bare, local_branch, head_remote, branch)
                 or (current_branch == local_branch and branch_is_pushed(bare, local_branch))
             )
         )
@@ -469,12 +537,14 @@ def _resolve_pr_local_branch(
                 )
             reset_existing = True
         else:
-            if pr_num is not None:
-                local_branch = f"pr-{pr_num}-{branch}"
+            owner = _pr_head_owner(ow_pr, head_remote, base_remote)
+            if owner is not None:
+                local_branch = f"{owner}-{branch}"
             if git.has_ref(bare, f"refs/heads/{local_branch}"):
                 if local_branch in checked_out:
                     raise UsageError(
-                        f"branch {local_branch!r} is already checked out in another worktree of {bare.stem}"
+                        f"{bare.stem}: branch {local_branch} is checked out in "
+                        f"{git.display_path(checked_out[local_branch])}"
                     )
                 if not _same_sha(bare, f"refs/heads/{local_branch}", pr_ref) and not branch_is_pushed(
                     bare, local_branch
@@ -496,6 +566,8 @@ def attach_pr_to_worktree(
     fetch_ref: str | None = None,
     remote_hint: str | None = None,
     ow_pr: str | None = None,
+    head_remote: str | None = None,
+    head_url: str | None = None,
 ) -> tuple[Step, ...]:
     """Safely switch an existing healthy worktree onto a PR or feature branch.
 
@@ -545,12 +617,12 @@ def attach_pr_to_worktree(
 
     if fetch_ref is not None:
         pr_remote = remote_hint or "origin"
-        pr_ref, pr_num = pr_local_ref(fetch_ref, branch)
+        pr_ref, _pr_num = pr_local_ref(fetch_ref, branch)
         steps.append(
             GitStep(("git", "-C", str(bare), "fetch", pr_remote, f"+{fetch_ref}:{pr_ref}"))
         )
         local_branch, reset_existing = _resolve_pr_local_branch(
-            bare, branch, pr_ref, pr_num, ow_pr, current_branch=cur_branch
+            bare, branch, pr_ref, ow_pr, head_remote, remote_hint, current_branch=cur_branch
         )
         if cur_branch == local_branch:
             steps.append(GitStep(("git", "-C", target, "reset", "--hard", pr_ref)))
@@ -564,6 +636,7 @@ def attach_pr_to_worktree(
         steps.append(GitStep(("git", "-C", target, "config", f"branch.{local_branch}.ow-base", base)))
         if ow_pr:
             steps.append(GitStep(("git", "-C", target, "config", f"branch.{local_branch}.ow-pr", ow_pr)))
+        steps.extend(head_upstream_steps(bare, local_branch, branch, head_remote, head_url))
         return tuple(steps)
 
     # Feature branch attach (no PR fetch_ref)
@@ -578,6 +651,7 @@ def attach_pr_to_worktree(
         )
     if git.has_ref(bare, f"refs/heads/{branch}"):
         if cur_branch != branch:
+            _refuse_checked_out(bare, branch, exclude=wt)
             steps.append(GitStep(("git", "-C", target, "switch", branch)))
         if remote_hint is not None and _config(bare, f"branch.{branch}.remote") is None:
             steps.extend(tracking_steps(target, branch, remote_hint))
@@ -588,11 +662,52 @@ def attach_pr_to_worktree(
         steps.extend(tracking_steps(target, branch, remote_hint))
     else:
         steps.append(GitStep(("git", "-C", target, "switch", "--no-track", "-c", branch, base)))
+        steps.extend(tracking_steps(target, branch, "origin"))
     steps.append(GitStep(("git", "-C", target, "config", f"branch.{branch}.ow-base", base)))
     return tuple(steps)
 
 
-def worktree_state(bare: Path, wt_path: Path) -> Literal["missing", "healthy", "broken", "foreign"]:
+WorktreeState = Literal["missing", "healthy", "moved", "broken", "forgotten", "foreign"]
+"""What `worktree_state` found at a path: nothing, a worktree `bare` registers and `ow` can use,
+one whose registration points at its old location (a moved workspace: `repair_step` fixes it),
+a directory of an interrupted creation (nothing of the user's: `cleanup_worktree` removes it),
+a directory whose registration `bare` forgot (`git worktree prune` after a move: it may hold
+work, so nothing touches it), or something that is not a worktree of `bare` at all."""
+
+
+def _holds_nothing(wt: Path) -> bool:
+    """Whether `wt` is empty or holds only its `.git` file."""
+    try:
+        return all(entry.name == ".git" for entry in wt.iterdir())
+    except OSError:
+        return False
+
+
+def _admin_dir(wt: Path) -> Path | None:
+    """The administrative directory `wt/.git` points at, or None when it is not a gitdir file."""
+    try:
+        content = (wt / ".git").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not content.startswith("gitdir: "):
+        return None
+    raw = content[len("gitdir: "):].strip()
+    admin = Path(raw) if os.path.isabs(raw) else wt / raw
+    try:
+        return admin.resolve()
+    except OSError:
+        return None
+
+
+def _is_initializing(admin: Path) -> bool:
+    """Whether `git worktree add` left `admin` locked as still being created."""
+    try:
+        return (admin / "locked").read_text(encoding="utf-8").strip().startswith("initializing")
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def worktree_state(bare: Path, wt_path: Path) -> WorktreeState:
     """Classify an existing worktree path for idempotent creation/update."""
     if not wt_path.exists() and not wt_path.is_symlink():
         return "missing"
@@ -609,43 +724,26 @@ def worktree_state(bare: Path, wt_path: Path) -> Literal["missing", "healthy", "
     if git_entry.is_dir() or not git_entry.is_file():
         return "foreign"
 
-    try:
-        content = git_entry.read_text(encoding="utf-8").strip()
-    except OSError:
-        return "broken"
-    if not content.startswith("gitdir: "):
+    admin = _admin_dir(wt_path)
+    if admin is None:
         return "foreign"
-
-    gitdir_str = content[len("gitdir: "):].strip()
-    gitdir = Path(gitdir_str) if os.path.isabs(gitdir_str) else (wt_path / gitdir_str)
     try:
-        gitdir = gitdir.resolve()
         bare_resolved = bare.resolve()
     except OSError:
-        return "broken"
-
-    if gitdir.parent.name != "worktrees" or gitdir.parent.parent != bare_resolved:
         return "foreign"
-    if not gitdir.is_dir():
+    if admin.parent.name != "worktrees" or admin.parent.parent != bare_resolved:
+        return "foreign"
+    if not admin.is_dir():
+        return "broken" if _holds_nothing(wt_path) else "forgotten"
+    if _is_initializing(admin):
         return "broken"
 
-    stored_gitdir_file = gitdir / "gitdir"
-    if not stored_gitdir_file.is_file():
-        return "broken"
     try:
-        stored_target = stored_gitdir_file.read_text(encoding="utf-8").strip()
-        if (gitdir / stored_target).resolve() != git_entry.resolve():
-            return "broken"
-    except OSError:
-        return "broken"
-
-    locked_file = gitdir / "locked"
-    if locked_file.is_file():
-        try:
-            if locked_file.read_text(encoding="utf-8").strip().startswith("initializing"):
-                return "broken"
-        except OSError:
-            return "broken"
+        stored = (admin / "gitdir").read_text(encoding="utf-8").strip()
+        if (admin / stored).resolve() != git_entry.resolve():
+            return "moved"
+    except (OSError, UnicodeDecodeError):
+        return "moved"
 
     head_check = git.run(["git", "-C", str(wt_path), "rev-parse", "--verify", "--quiet", "HEAD"])
     if head_check.returncode != 0:
@@ -653,22 +751,47 @@ def worktree_state(bare: Path, wt_path: Path) -> Literal["missing", "healthy", "
     return "healthy"
 
 
+def repair_step(bare: Path, wt: Path) -> GitStep:
+    """The step that re-registers a moved worktree: `bare` learns where `wt` is now."""
+    return GitStep(("git", "-C", str(bare), "worktree", "repair", str(wt)))
+
+
+def removal_blocker(wt: Path) -> str | None:
+    """Why `cleanup_worktree` must not remove `wt`, or None when it provably holds no work.
+
+    Safe to remove: nothing there, a directory of a creation git itself marks `initializing`,
+    or a worktree whose `git status --porcelain --ignored` is empty.
+    """
+    if wt.is_symlink():
+        return f"{wt} is a symlink"
+    if not wt.exists():
+        return None
+    if not wt.is_dir():
+        return f"{wt} is not a directory"
+    admin = _admin_dir(wt)
+    if (admin is not None and _is_initializing(admin)) or _holds_nothing(wt):
+        return None
+    status = git.run(["git", "-C", str(wt), "status", "--porcelain", "--ignored"])
+    if status.returncode != 0:
+        return f"{wt} may hold work and git cannot say (git status failed)"
+    if status.stdout.strip():
+        return f"{wt} holds changes or files git does not track (git status --porcelain --ignored is not empty)"
+    return None
+
+
 def cleanup_worktree(bare: Path, wt: Path) -> None:
-    """Best-effort removal of a worktree, including one left locked `initializing`."""
+    """Remove `wt` and its registration when it provably holds no work.
+
+    Raises `UsageError` when `removal_blocker` finds any; nothing is touched then.
+    """
+    reason = removal_blocker(wt)
+    if reason is not None:
+        raise UsageError(f"{bare.stem}: refusing to remove: {reason}; move your work out first")
     for argv in (
         ["git", "-C", str(bare), "worktree", "unlock", str(wt)],
         ["git", "-C", str(bare), "worktree", "remove", "--force", str(wt)],
     ):
-        try:
-            git.run(argv)
-        except (OSError, git.GitFailed, UsageError) as exc:
-            term.warn(f"{bare.stem}: worktree cleanup command failed ({exc})")
+        git.run(argv)
     if wt.exists() or wt.is_symlink():
-        try:
-            shutil.rmtree(wt)
-        except OSError as exc:
-            term.warn(f"{bare.stem}: could not remove {wt}: {exc}")
-    try:
-        git.run(["git", "-C", str(bare), "worktree", "prune"])
-    except (OSError, git.GitFailed, UsageError) as exc:
-        term.warn(f"{bare.stem}: worktree prune failed ({exc})")
+        shutil.rmtree(wt)
+    git.run(["git", "-C", str(bare), "worktree", "prune"])

@@ -1,7 +1,8 @@
 """Container runtime helper shared by service plugins (`postgres`, `mailsink`).
 
-Support module, not a plugin. Detects `docker` or `podman`, inspects and ensures
-global shared containers, and resolves non-colliding host ports.
+Support module, not a plugin. Inspects and ensures global shared containers, and resolves
+non-colliding host ports. The engine itself (`docker` or `podman`) comes from
+`ow.core.container_engine`.
 """
 
 from __future__ import annotations
@@ -9,14 +10,17 @@ from __future__ import annotations
 import functools
 import json
 import os
-import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
+
+from ow.core.container_engine import detect_engine as detect_engine  # the plugins call `containers.detect_engine()`
+from ow.plugin_api import is_port_free
 
 
 @dataclass(frozen=True)
@@ -28,36 +32,13 @@ class ContainerState:
     bind_addresses: Mapping[int, str] = field(default_factory=dict)
 
 
-def detect_engine() -> str | None:
-    """Return the container CLI to invoke (`OW_CONTAINER_ENGINE`, else `docker` or `podman`), or None when absent."""
-    override = os.environ.get("OW_CONTAINER_ENGINE", "").strip()
-    if override:
-        return override if shutil.which(override) else None
-    for candidate in ("docker", "podman"):
-        if shutil.which(candidate):
-            return candidate
-    return None
-
-
-def detect_container_engine() -> str | None:
-    """The engine's name (`docker`, `podman`), even when `OW_CONTAINER_ENGINE` is a path; None when absent."""
-    engine = detect_engine()
-    return None if engine is None else Path(engine).name
-
-
 @functools.cache
 def engine_ready(engine: str) -> bool:
-    """Whether `engine` can reach its daemon (`<engine> info` exits 0)."""
+    """Whether `engine` can reach its daemon (`<engine> info` exits 0). A slow engine is waited for."""
     try:
-        res = subprocess.run(
-            [engine, "info"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
+        res = subprocess.run([engine, "info"], capture_output=True, text=True, check=False)
         return res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
+    except OSError:
         return False
 
 
@@ -87,14 +68,8 @@ def _parse_ports(raw_ports: object) -> tuple[dict[int, int], dict[int, str]]:
 def inspect_container(engine: str, name: str) -> ContainerState | None:
     """Return the container's state and published ports, or None when it does not exist."""
     try:
-        res = subprocess.run(
-            [engine, "inspect", name],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        res = subprocess.run([engine, "inspect", name], capture_output=True, text=True, check=False)
+    except OSError:
         return None
     if res.returncode != 0:
         return None
@@ -119,16 +94,6 @@ def inspect_container(engine: str, name: str) -> ContainerState | None:
     )
 
 
-def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
-    """Whether `host:port` is currently unbound."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        try:
-            sock.bind((host, port))
-            return True
-        except OSError:
-            return False
-
-
 def resolve_host_port(
     engine: str | None,
     container_name: str,
@@ -148,6 +113,39 @@ def resolve_host_port(
     return preferred if is_port_free(preferred, bind_address) else fallback
 
 
+def _first_line(proc: subprocess.CompletedProcess[str]) -> str:
+    """The first line of the engine's stderr (stdout when stderr is empty): enough for a one-line warning.
+
+    podman chains an error's causes on one line, with storage paths in between: a long chain keeps
+    its first two links and its last one, the cause.
+    """
+    lines = (proc.stderr or proc.stdout).strip().splitlines()
+    line = lines[0].strip() if lines else ""
+    links = line.split(": ")
+    if len(line) > 200 and len(links) > 3:
+        return ": ".join([*links[:2], "…", links[-1]])
+    return line
+
+
+def first_busy_port(
+    engine: str,
+    name: str,
+    ports: Sequence[tuple[str, int]],
+    bind_address: str = "127.0.0.1",
+) -> str | None:
+    """The `<bind_address>:<port> is in use; free it or set <setting>` warning for the first busy `(setting, port)`.
+
+    None when `name` is already running (it owns its ports) or every port is free.
+    """
+    state = inspect_container(engine, name)
+    if state is not None and state.status == "running":
+        return None
+    for setting, port in ports:
+        if not is_port_free(port, bind_address):
+            return f"{bind_address}:{port} is in use; free it or set {setting}"
+    return None
+
+
 def ensure_network(engine: str, name: str = "ow-net") -> None:
     """Create bridge network `name` if it does not already exist."""
     check = subprocess.run(
@@ -165,7 +163,7 @@ def ensure_network(engine: str, name: str = "ow-net") -> None:
         check=False,
     )
     if created.returncode != 0:
-        detail = (created.stderr or created.stdout).strip()
+        detail = _first_line(created)
         raise RuntimeError(f"{engine} network create {name} failed: {detail}")
 
 
@@ -209,7 +207,7 @@ def ensure_container(
             )
             if started.returncode == 0:
                 return "started"
-            detail = (started.stderr or started.stdout).strip()
+            detail = _first_line(started)
             raise RuntimeError(f"{engine} start {name} failed: {detail}")
         # Existing container's port or bind address no longer matches (e.g. host port busy
         # or bind_address changed); cleanly stop if running, remove, and recreate while
@@ -222,7 +220,7 @@ def ensure_container(
                 check=False,
             )
             if stopped.returncode != 0:
-                detail = (stopped.stderr or stopped.stdout).strip()
+                detail = _first_line(stopped)
                 raise RuntimeError(f"{engine} stop {name} failed: {detail}")
         removed = subprocess.run(
             [engine, "rm", name],
@@ -231,7 +229,7 @@ def ensure_container(
             check=False,
         )
         if removed.returncode != 0:
-            detail = (removed.stderr or removed.stdout).strip()
+            detail = _first_line(removed)
             raise RuntimeError(f"{engine} rm {name} failed: {detail}")
 
     argv = [engine, "run", "-d", "--name", name]
@@ -241,16 +239,40 @@ def ensure_container(
         argv.extend(["-p", f"{bind_address}:{host_port}:{container_port}"])
     for source, target in volumes:
         argv.extend(["-v", f"{source}:{target}"])
-    if isinstance(env, Mapping):
-        for key, value in env.items():
-            argv.extend(["-e", f"{key}={value}"])
-    argv.append(image)
-
-    created = subprocess.run(argv, capture_output=True, text=True, check=False)
+    env_file = _write_env_file(env) if isinstance(env, Mapping) and env else None
+    try:
+        if env_file is not None:
+            argv.extend(["--env-file", str(env_file)])
+        argv.append(image)
+        created = subprocess.run(argv, capture_output=True, text=True, check=False)
+    finally:
+        if env_file is not None:
+            env_file.unlink(missing_ok=True)
     if created.returncode != 0:
-        detail = (created.stderr or created.stdout).strip()
+        detail = _first_line(created)
         raise RuntimeError(f"{engine} run {name} failed: {detail}")
     return "created"
+
+
+def _write_env_file(env: Mapping[str, str]) -> Path:
+    """Write `env` as `KEY=value` lines to a new 0600 file, so a secret never shows in the process list.
+
+    The caller deletes it once the container is created.
+    """
+    lines = []
+    for key, value in env.items():
+        if "\n" in key or "\n" in value or "=" in key:
+            raise RuntimeError(f"environment variable {key!r} cannot be passed to a container")
+        lines.append(f"{key}={value}\n")
+    fd, raw_path = tempfile.mkstemp(prefix="ow-container-env-", suffix=".env")
+    path = Path(raw_path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write("".join(lines))
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return path
 
 
 def wait_for_tcp(host: str, port: int, *, timeout: float = 15.0) -> bool:
@@ -294,7 +316,7 @@ def stop_container(engine: str, name: str) -> bool:
         check=False,
     )
     if res.returncode != 0:
-        detail = (res.stderr or res.stdout).strip()
+        detail = _first_line(res)
         raise RuntimeError(f"{engine} stop {name} failed: {detail}")
     return True
 

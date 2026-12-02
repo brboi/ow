@@ -3,22 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING
 
 from ow import term
 from ow.core import config
-from ow.core.plugins import Setting, StatusInfo, hookimpl
+from ow.plugin_api import RepoFacts, Setting, SmtpService, StatusInfo, Workspace, hookimpl
 from ow.plugins import _containers as containers
-from ow.specs.services import SmtpService
-
-if TYPE_CHECKING:
-    from ow.core.facts import RepoFacts
-    from ow.core.workspace import Workspace
 
 _CONTAINER = "ow-mailsink"
 
 _SETTINGS = (
-    Setting(key="mailsink.image", type=str, default="axllent/mailpit", help="Mailpit container image"),
+    Setting(key="mailsink.image", type=str, default="axllent/mailpit:v1.34.0", help="Mailpit container image"),
     Setting(key="mailsink.smtp_port", type=int, default=1025, help="Host SMTP port for mailsink"),
     Setting(key="mailsink.web_port", type=int, default=8025, help="Host Web UI port for mailsink"),
 )
@@ -66,9 +60,12 @@ def ow_before_run(ws: Workspace, workspaces: Sequence[Workspace]) -> list[str] |
 
     image, smtp_port, web_port = _cfg(ws.settings)
     try:
-        state = containers.inspect_container(engine, _CONTAINER)
-        if state is None or state.status != "running":
-            term.out(f"# mailsink: starting {_CONTAINER} ({image})...")
+        busy = containers.first_busy_port(
+            engine, _CONTAINER, (("mailsink.smtp_port", smtp_port), ("mailsink.web_port", web_port))
+        )
+        if busy is not None:
+            term.warn(f"mailsink: {busy}")
+            return None
         containers.ensure_container(
             engine,
             _CONTAINER,

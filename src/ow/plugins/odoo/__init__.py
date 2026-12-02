@@ -8,29 +8,26 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-from ow.core.plugins import (
+from ow.plugin_api import (
     Diagnostic,
+    EditorContribution,
     GeneratedFile,
     KnownRepo,
+    PythonEnvironment,
     ResolvedRepo,
     ResolvedSpec,
     RunCommand,
     SandboxMounts,
     Setting,
     StackInfo,
+    Workspace,
     hookimpl,
 )
 from ow.plugins._odoo_repos import ODOO_REPOS
 from ow.plugins.odoo import files, runner, stacks, targets
 from ow.plugins.odoo import settings as odoo_settings
 from ow.plugins.odoo.release import get_core
-from ow.specs.editors import EditorContribution
-from ow.specs.python_env import PythonEnvironment
-
-if TYPE_CHECKING:
-    from ow.core.workspace import Workspace
 
 
 @hookimpl
@@ -97,6 +94,12 @@ def ow_is_base_branch(repo: str, branch: str) -> bool | None:
 
 
 @hookimpl
+def ow_infer_base(repo: str, branch: str) -> str | None:
+    """Infer `origin/<series>` for a branch named after an Odoo series (`17.0-hotfix` -> `origin/17.0`)."""
+    return targets.infer_base(repo, branch)
+
+
+@hookimpl
 def ow_expand_workspace_repos(
     repos: tuple[ResolvedRepo, ...],
     known_repos: Mapping[str, KnownRepo],
@@ -110,27 +113,19 @@ def ow_stack_values(
     ws: Workspace | None,
     ws_values: Mapping[str, object],
     siblings: Sequence[Workspace],
-    pending: Sequence[Mapping[str, object]],
     global_settings: Mapping[str, object],
     repo_paths: Sequence[Path] | None = None,
     repo_names: Sequence[str] | None = None,
 ) -> dict[str, object] | None:
-    """Pin `odoo.http_port` and `odoo.gevent_port` (non-colliding), and `odoo.db_name` on promotion."""
+    """Pin `odoo.http_port` and `odoo.gevent_port` (non-colliding), and `odoo.db_name` on conversion."""
     return stacks.stack_values(
         ws,
         ws_values,
         siblings,
-        pending,
         global_settings,
         repo_paths=repo_paths,
         repo_names=repo_names,
     )
-
-
-@hookimpl
-def ow_stack_name(ws: Workspace) -> str | None:
-    """Suggest `odoo` when promoting a workspace containing an Odoo core checkout."""
-    return stacks.stack_name(ws)
 
 
 @hookimpl
@@ -140,12 +135,20 @@ def ow_stack_info(ws: Workspace) -> StackInfo | None:
 
 
 @hookimpl
-def ow_runner(ws: Workspace, args: tuple[str, ...], answers: Callable[[str], list]) -> RunCommand | None:
-    """Run Odoo locally using the workspace's resolved Python virtualenv (or `mise exec`)."""
+def ow_runner(ws: Workspace | None, args: tuple[str, ...], answers: Callable[..., list]) -> RunCommand | None:
+    """Run one Odoo stack locally in its Python virtualenv; nothing for a multi-stack root as a whole."""
+    if ws is None:
+        return None
     core, core_diagnostics = get_core(ws)
     if core_diagnostics or core is None:
         return None
     return runner.run_command(ws, core, args, answers)
+
+
+@hookimpl
+def ow_before_run(ws: Workspace, workspaces: Sequence[Workspace]) -> list[Diagnostic]:
+    """Warn when an Odoo workspace about to run shares its database with another one."""
+    return runner.shared_database_warnings(workspaces)
 
 
 @hookimpl

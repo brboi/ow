@@ -1,64 +1,171 @@
-"""`ow init` — initialize, compose, adopt, or repair the current directory as an ow workspace."""
+"""`ow init` — initialize, adopt, or repair the current directory as an ow workspace."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+import shlex
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ow import term
 from ow.commands import add as add_cmd
+from ow.commands._promote import move_into_stack
 from ow.commands._repos import resolve_base
-from ow.commands._shared import known_repo_catalog, print_dropped, refresh_workspace, remotes_of
-from ow.commands._specs import deduplicate_name, parse_unit_spec
+from ow.commands._shared import (
+    known_repo_catalog,
+    print_dropped,
+    refresh_workspace,
+    remotes_of,
+    render_value,
+    run_steps,
+)
+from ow.commands._specs import is_known_repo
 from ow.commands._workspace import (
     AddResult,
     UnitMode,
     UnitResult,
     create_workspace_unit,
+    existing_values_error,
+    open_workspace_session,
+    parse_setting_options,
     report_result,
-    resolve_required_spec,
+    resolve_specs,
     stack_info,
     sync_multi_files,
     unique_setting_values,
 )
-from ow.core import config, git, index, stacks
-from ow.core.plugins import ResolvedSpec
-from ow.core.session import global_settings, open_session, workspace_plugins
+from ow.core import bases, config, git, index, stacks
+from ow.core.paths import repos_dir
+from ow.core.plan import GitStep
+from ow.core.session import (
+    LEGACY_ROOT_KEYS,
+    open_session,
+    vars_target,
+)
 from ow.core.workspace import build_workspace, derive_repos, find_root
-from ow.errors import UsageError
+from ow.errors import OwError, UsageError
 
 if TYPE_CHECKING:
     from ow.core.plugins import Plugins
+
+
+def _legacy_bases(rejected: Mapping[str, object]) -> dict[str, tuple[str, str]]:
+    """The `[repos]` entries in the ow 3.0.0a1 format: repo -> (qualified base, feature branch).
+
+    That format spelled `<base>..<feature>`; the base now lives in `branch.<feature>.ow-base`
+    and `[repos]` only holds the repo's default base.
+    """
+    legacy: dict[str, tuple[str, str]] = {}
+    for name, raw in rejected.items():
+        if not isinstance(raw, str) or ".." not in raw:
+            continue
+        try:
+            base_text, feature = bases.split_range(raw)
+            if feature is not None:
+                legacy[name] = (bases.parse_base_for(base_text, name), feature)
+        except bases.BaseError:
+            continue
+    return legacy
+
+
+def _migrate_legacy_bases(
+    root: Path, legacy: Mapping[str, tuple[str, str]], *, dry_run: bool
+) -> None:
+    """Record each legacy entry's base as `branch.<feature>.ow-base`, unless that branch has one."""
+    for name, (base, feature) in legacy.items():
+        bare = repos_dir() / f"{name}.git"
+        term.out(f"# {name}: [repos] entry in the 3.0.0a1 format; its base is now {base}")
+        if not git.has_ref(bare, f"refs/heads/{feature}"):
+            term.warn(f"{name}: branch {feature} not found; only the default base {base} is recorded")
+            continue
+        if git.read(["git", "-C", str(bare), "config", "--get", f"branch.{feature}.ow-base"], check=False):
+            continue
+        argv = ("git", "-C", str(bare), "config", f"branch.{feature}.ow-base", base)
+        if run_steps(name, [GitStep(argv)], root=root, dry_run=dry_run) != 0:
+            raise OwError(f"{name}: could not record the base of {feature}")
+
+
+def _legacy_layout(
+    unknown: Mapping[str, object],
+    values: Mapping[str, object],
+    declared: Mapping[str, Any],
+) -> tuple[dict[str, object], set[str]]:
+    """What `ow init` rewrites of an ow 3.0.0a1 or 2.x `.ow/config.toml`: `(moved, forget)`.
+
+    `version` and `templates` go. Each `[vars]` key that is a declared `odoo.<key>` setting moves
+    to `[odoo]` unless `[odoo]` already sets it (its value wins and the `[vars]` one goes);
+    any other `[vars]` key stays: an unknown key like the rest. `moved` maps the new keys to their values and
+    `forget` holds the old keys the rewrite removes.
+    """
+    moved: dict[str, object] = {}
+    forget: set[str] = set()
+    for key, value in unknown.items():
+        if key in LEGACY_ROOT_KEYS:
+            term.out(f"# {key}: removed from .ow/config.toml (ow 3.0.0a1 format)")
+            forget.add(key)
+        elif key.startswith("vars."):
+            target = vars_target(key, value, declared)
+            if target is None:
+                continue  # an unknown key like any other: the session warns about it
+            forget.add(key)
+            if target in values:
+                term.warn(f"{key} dropped: [odoo] already sets {target}")
+            else:
+                term.out(f"# {key} moves to {target}")
+                moved[target] = value
+    return moved, forget
 
 
 def _repair_and_adopt_single(
     root: Path,
     plugins: Plugins,
     *,
+    values: Mapping[str, object] | None = None,
     dry_run: bool = False,
 ) -> tuple[UnitResult, int]:
     """Repair prunable worktrees, adopt any missing `[repos]` entries, re-index, and refresh."""
-    plugins = workspace_plugins(root, plugins)[0]
     declared = {s.key: s for s in plugins.settings()}
     is_stack = stacks.is_stack_dir(root)
     config_path = (root.parent / ".ow" / "config.toml") if is_stack else (root / ".ow" / "config.toml")
     is_new_config = not is_stack and not config_path.is_file()
 
+    layer_unknown: Mapping[str, object] = {}
+    root_unknown: Mapping[str, object] = {}
     if is_stack:
-        _ws_layer, stacks_cfg = config.read_multi_config(config_path, declared, remotes_of)
+        ws_layer, stacks_cfg = config.read_multi_config(config_path, declared, remotes_of)
+        root_unknown = ws_layer.unknown
         sc = stacks_cfg.get(root.name)
         accepted = dict(sc.accepted_repos) if sc else {}
+        rejected = dict(sc.rejected_repos) if sc else {}
         ws_values = dict(sc.layer.values) if sc else {}
     elif not is_new_config:
-        ws_layer, accepted, _rejected = config.read_workspace_config(
+        ws_layer, accepted, rejected = config.read_workspace_config(
             config_path, declared, remotes_of
         )
+        layer_unknown = ws_layer.unknown
         ws_values = dict(ws_layer.values)
     else:
         accepted = {}
+        rejected = {}
         ws_values = {}
+
+    if values:
+        if not is_new_config:
+            raise existing_values_error(root.name)
+        ws_values.update(values)
+        for key, value in values.items():
+            term.out(f"# {root.name}: set {key} = {render_value(value)}")
+
+    legacy = _legacy_bases(rejected)
+    migrated_keys = {f"repos.{name}" for name in legacy}
+    accepted.update({name: base for name, (base, _feature) in legacy.items()})
+    _migrate_legacy_bases(root, legacy, dry_run=dry_run)
+    moved, forget = _legacy_layout(layer_unknown, ws_values, declared)
+    root_only = {key: value for key, value in root_unknown.items() if key in LEGACY_ROOT_KEYS}
+    _no_moves, root_forget = _legacy_layout(root_only, {}, declared)
+    ws_values.update(moved)
 
     if dry_run:
         initial_locations = derive_repos(root, accepted)
@@ -111,7 +218,7 @@ def _repair_and_adopt_single(
             )
 
     locations = derive_repos(root, accepted)
-    changed = is_new_config
+    changed = is_new_config or bool(legacy) or bool(forget) or bool(root_forget)
     for loc in locations:
         if loc.name not in accepted and loc.problem != "forgotten":
             try:
@@ -122,25 +229,30 @@ def _repair_and_adopt_single(
             except UsageError as exc:
                 term.warn(f"{loc.name}: {exc}")
 
-    def write_config() -> None:
+    def write_config(known: Mapping[str, Any] = declared) -> None:
         if is_stack:
             dropped = config.write_stack(
                 config_path,
                 root.name,
                 accepted,
                 ws_values,
-                declared=declared,
+                declared=known,
                 remotes_of=remotes_of,
             )
+            if root_forget:
+                config.update_multi_workspace(
+                    config_path, lambda current: current, declared=known, forget=root_forget
+                )
         else:
-            dropped = config.write_workspace(
+            dropped = config.update_workspace(
                 config_path,
                 accepted,
-                ws_values,
-                declared=declared,
+                lambda _current: ws_values,
+                declared=known,
                 remotes_of=remotes_of,
+                forget=forget,
             )
-        print_dropped(dropped)
+        print_dropped({key: value for key, value in dropped.items() if key not in migrated_keys})
 
     if changed:
         write_config()
@@ -155,7 +267,6 @@ def _repair_and_adopt_single(
     if is_new_config:
         unique_values = unique_setting_values(session, plugins)
         if unique_values:
-            declared.update(session.declared)  # the keys of in-repo plugins, or writing the config drops them
             ws_values.update(unique_values)
             write_config()
             changed = True
@@ -178,6 +289,21 @@ def _repair_and_adopt_single(
     return unit, code
 
 
+def _refuse_nested(target_dir: Path, new_directory_recipe: str) -> None:
+    """Refuse to start a workspace inside another one, or in a container of standalone workspaces (e.g. `~/dev`)."""
+    enclosing = find_root(target_dir.parent)
+    if enclosing is not None:
+        raise UsageError(
+            f"{target_dir} is inside existing workspace {enclosing}; "
+            "run `ow init` in a separate directory or `ow add` from the workspace"
+        )
+    if _has_unrelated_child_workspaces(target_dir):
+        raise UsageError(
+            f"{git.display_path(target_dir)} already contains standalone ow workspaces; "
+            f"create the workspace in a new directory: {new_directory_recipe}"
+        )
+
+
 def _has_unrelated_child_workspaces(target_dir: Path) -> bool:
     """True when `target_dir` holds direct child standalone workspaces (e.g. `~/dev`)."""
     try:
@@ -191,28 +317,138 @@ def _has_unrelated_child_workspaces(target_dir: Path) -> bool:
     return False
 
 
+_DIRECTORY_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _new_directory_recipe(specs: Sequence[str], plugins: Plugins) -> str:
+    """The commands that make `ow init` run in a new directory, keeping the specs given.
+
+    A lone plain word that is no known repo is taken for the name of the directory.
+    """
+    if (
+        len(specs) == 1
+        and _DIRECTORY_NAME_RE.fullmatch(specs[0])
+        and not is_known_repo(specs[0], known_repo_catalog(plugins))
+    ):
+        return f"mkdir {specs[0]} && cd {specs[0]} && ow init"
+    tail = "".join(f" {shlex.quote(spec)}" for spec in specs)
+    return f"mkdir <dir> && cd <dir> && ow init{tail}"
+
+
 def run(
     plugins: Plugins,
     specs: Sequence[str] = (),
     *,
-    branch: str | None = None,
-    as_name: str | None = None,
+    config_options: Sequence[str] = (),
+    multi_stack: bool = False,
+    move_existing_to: str | None = None,
     dry_run: bool = False,
     yes: bool = False,
     cwd: Path | None = None,
 ) -> int:
-    """Initialize, compose, adopt, or repair the current directory as an ow workspace."""
+    """Initialize, adopt, or repair the current directory as an ow workspace.
+
+    One workspace per command: `specs` all go to its one stack, `ow init` alone makes it empty.
+    `config_options` are the `-c KEY=VALUE` settings of the workspace it creates.
+    `multi_stack` makes an empty multi-stack workspace instead; on a mono-stack workspace that holds
+    repos, `move_existing_to` names the stack that receives them.
+    """
+    if move_existing_to is not None and not multi_stack:
+        raise UsageError("--move-existing-to goes with --multi-stack")
+    if multi_stack and specs:
+        raise UsageError(
+            "--multi-stack makes a workspace without repos; add them with `ow add -s STACK SPEC…`"
+        )
+    if multi_stack and config_options:
+        raise UsageError(
+            "-c sets the settings of a stack, and --multi-stack creates none; "
+            "pass it to `ow add -s STACK`"
+        )
+    values = parse_setting_options(plugins, config_options)
     target_dir = (cwd or Path.cwd()).resolve()
-    result = _execute(
-        plugins,
-        target_dir,
-        specs,
-        branch=branch,
-        as_name=as_name,
-        dry_run=dry_run,
-        yes=yes,
-    )
+    if multi_stack:
+        result = _init_multi_stack(
+            plugins, target_dir, move_existing_to=move_existing_to, dry_run=dry_run, yes=yes
+        )
+    else:
+        result = _execute(plugins, target_dir, specs, values=values, dry_run=dry_run)
     return report_result(result, create_verb="initialized")
+
+
+def _init_multi_stack(
+    plugins: Plugins,
+    target_dir: Path,
+    *,
+    move_existing_to: str | None,
+    dry_run: bool,
+    yes: bool,
+) -> AddResult:
+    """Make `target_dir` an empty multi-stack workspace, or turn its mono-stack workspace into one.
+
+    A mono-stack workspace that holds repos moves them into the stack `move_existing_to`.
+    An empty multi-stack workspace is not indexed before its first stack.
+    """
+    shown = git.display_path(target_dir)
+    if stacks.detect_multi_workspace(target_dir) is not None:
+        if move_existing_to is not None:
+            raise UsageError(f"{shown} is already a multi-stack workspace: nothing to move")
+        return _execute(plugins, target_dir, (), values={}, dry_run=dry_run)
+    if stacks.is_stack_dir(target_dir):
+        raise UsageError(
+            f"{shown} is a stack of {target_dir.parent.name}; run `ow init --multi-stack` in a new directory"
+        )
+
+    config_path = target_dir / ".ow" / "config.toml"
+    declared = {s.key: s for s in plugins.settings()}
+    if config_path.is_file():
+        session = open_workspace_session(plugins, target_dir)
+        names = [loc.name for loc in session.locations]
+        if names:
+            if move_existing_to is None:
+                raise UsageError(
+                    f"{shown} holds repos ({', '.join(names)}): "
+                    "ow init --multi-stack --move-existing-to <stack> moves them into the stack <stack>, "
+                    f"e.g. --move-existing-to {target_dir.name}"
+                )
+            moved_root, code = move_into_stack(
+                session, stack=move_existing_to, dry_run=dry_run, yes=yes
+            )
+            if moved_root is None:
+                return AddResult(workspaces=(), exit_code=code)
+            return AddResult(
+                workspaces=(
+                    UnitResult(name=move_existing_to, root=moved_root, is_stack=True, action="updated"),
+                ),
+                workspace_files=sync_multi_files(target_dir, plugins),
+            )
+        if move_existing_to is not None:
+            raise UsageError(f"--move-existing-to has nothing to move: {shown} holds no repos")
+        action = "planned" if dry_run else "updated"
+        term.out(f"# make workspace {target_dir.name} at {shown} a multi-stack workspace")
+        if not dry_run:
+            config.declare_stacks(config_path, declared=declared)
+            index.remove(target_dir)
+        return AddResult(
+            workspaces=(UnitResult(name=target_dir.name, root=target_dir, is_stack=False, action=action),)
+        )
+
+    adoptable = derive_repos(target_dir)
+    if adoptable:
+        raise UsageError(
+            f"{shown} holds repos ({', '.join(loc.name for loc in adoptable)}) that ow has not adopted: "
+            "run `ow init` first"
+        )
+    if move_existing_to is not None:
+        raise UsageError(f"--move-existing-to has nothing to move: {shown} holds no repos")
+    _refuse_nested(target_dir, "mkdir <dir> && cd <dir> && ow init --multi-stack")
+
+    action = "planned" if dry_run else "created"
+    term.out(f"# initialize empty multi-stack workspace at {shown}")
+    if not dry_run:
+        config.declare_stacks(config_path, declared=declared)
+    return AddResult(
+        workspaces=(UnitResult(name=target_dir.name, root=target_dir, is_stack=False, action=action),)
+    )
 
 
 def _execute(
@@ -220,18 +456,18 @@ def _execute(
     target_dir: Path,
     specs: Sequence[str],
     *,
-    branch: str | None,
-    as_name: str | None,
+    values: Mapping[str, object],
     dry_run: bool,
-    yes: bool,
 ) -> AddResult:
     # 1. Existing multi-stack workspace root
     existing_multi = stacks.detect_multi_workspace(target_dir)
     if existing_multi is not None:
-        if as_name is not None:
+        if specs:
             raise UsageError(
-                "--as is only used when promoting an existing mono-stack workspace to multi-stack"
+                f"{git.display_path(target_dir)} is a multi-stack workspace: add repos with `ow add -s STACK SPEC…`"
             )
+        if values:
+            raise existing_values_error(target_dir.name)
         repaired_list: list[UnitResult] = []
         exit_code = 0
         for stack_path in existing_multi:
@@ -239,25 +475,13 @@ def _execute(
             repaired_list.append(ws_info)
             exit_code = max(exit_code, code)
         ws_files: tuple[Path, ...] = ()
-        if not dry_run:
+        if not existing_multi:
+            repaired_list.append(
+                UnitResult(name=target_dir.name, root=target_dir, is_stack=False, action="unchanged")
+            )
+        elif not dry_run:
             index.add(target_dir)
             ws_files = sync_multi_files(target_dir, plugins)
-
-        if specs:
-            add_res = add_cmd.apply_specs_to_existing(
-                plugins,
-                specs,
-                cwd=target_dir,
-                branch=branch,
-                as_name=as_name,
-                dry_run=dry_run,
-                yes=yes,
-            )
-            return replace(
-                add_res,
-                workspace_files=add_res.workspace_files or ws_files,
-                exit_code=max(exit_code, add_res.exit_code),
-            )
         return AddResult(
             workspaces=tuple(repaired_list),
             workspace_files=ws_files,
@@ -269,137 +493,39 @@ def _execute(
     adoptable_locs = () if has_own_config else derive_repos(target_dir)
     if has_own_config or adoptable_locs:
         if not specs:
-            if as_name is not None:
-                raise UsageError(
-                    "--as is only used when promoting a mono-stack workspace with <name>=<spec>"
-                )
-            repaired, code = _repair_and_adopt_single(target_dir, plugins, dry_run=dry_run)
+            repaired, code = _repair_and_adopt_single(
+                target_dir, plugins, values=values, dry_run=dry_run
+            )
             ws_files = ()
             if not dry_run and repaired.is_stack:
                 ws_files = sync_multi_files(target_dir.parent.resolve(), plugins)
             return AddResult(workspaces=(repaired,), workspace_files=ws_files, exit_code=code)
-
-        # Interrupted `ow init` (worktrees present, no config.toml yet) with 1 unnamed spec:
-        # resume directly so broken `initializing` worktrees are cleaned up before refresh.
-        if not has_own_config and len(specs) == 1:
-            unit = parse_unit_spec(specs[0], allow_run_args=False)
-            if unit.name is None:
-                if as_name is not None:
-                    raise UsageError(
-                        "--as is only used when promoting a mono-stack workspace with <name>=<spec>"
-                    )
-                resume_plugins = workspace_plugins(target_dir, plugins)[0]
-                catalog = known_repo_catalog(resume_plugins)
-                settings = global_settings(resume_plugins)
-                resolved = resolve_required_spec(unit.spec, resume_plugins, catalog, settings)
-                created, code = create_workspace_unit(
-                    resume_plugins,
-                    root=target_dir,
-                    resolved=resolved,
-                    mode=UnitMode.mono(allow_existing_dir=True, allow_attach=True, dry_run=dry_run),
-                    branch=branch,
-                )
-                return AddResult(workspaces=(created,), exit_code=code)
-
-        _repaired, code = _repair_and_adopt_single(target_dir, plugins, dry_run=dry_run)
-        add_res = add_cmd.apply_specs_to_existing(
-            plugins,
-            specs,
-            cwd=target_dir,
-            branch=branch,
-            as_name=as_name,
-            dry_run=dry_run,
-            yes=yes,
-        )
-        return replace(add_res, exit_code=max(code, add_res.exit_code))
-
-    # Prevent accidental `ow init` inside a subdirectory of an existing workspace
-    enclosing = find_root(target_dir.parent)
-    if enclosing is not None:
-        raise UsageError(
-            f"{target_dir} is inside existing workspace {enclosing}; "
-            "run `ow init` in a separate directory or `ow add` from the workspace"
-        )
-
-    # Prevent accidental `ow init` in a container holding unrelated standalone workspaces (e.g. ~/dev)
-    if _has_unrelated_child_workspaces(target_dir):
-        raise UsageError(
-            f"{target_dir} already contains standalone ow workspaces; "
-            "create and cd into a new directory before running `ow init`"
-        )
-
-    if as_name is not None:
-        raise UsageError(
-            "--as is only used when promoting an existing mono-stack workspace to multi-stack"
-        )
-
-    # 3. Fresh directory: 0 specs -> empty mono-stack workspace (like `git init`)
-    if not specs:
-        created, code = _repair_and_adopt_single(target_dir, plugins, dry_run=dry_run)
-        return AddResult(workspaces=(created,), exit_code=code)
-
-    # Parse all specs before resolving targets, and resolve targets before mutating disk
-    units = [parse_unit_spec(raw, allow_run_args=False) for raw in specs]
-    if not (len(units) == 1 and units[0].name is None):
-        seen_explicit: set[str] = set()
-        for unit in units:
-            if unit.name is not None:
-                if unit.name in seen_explicit:
-                    raise UsageError(f"duplicate stack name {unit.name!r}")
-                seen_explicit.add(unit.name)
-
-    catalog = known_repo_catalog(plugins)
-    settings = global_settings(plugins)
-    parsed: list[tuple[str | None, ResolvedSpec]] = [
-        (unit.name, resolve_required_spec(unit.spec, plugins, catalog, settings))
-        for unit in units
-    ]
-
-    # 4. Single unnamed spec -> mono-stack workspace in `target_dir`
-    if len(parsed) == 1 and parsed[0][0] is None:
-        _name, resolved = parsed[0]
-        created, code = create_workspace_unit(
-            plugins,
-            root=target_dir,
-            resolved=resolved,
-            mode=UnitMode.mono(allow_existing_dir=True, dry_run=dry_run),
-            branch=branch,
-        )
-        return AddResult(workspaces=(created,), exit_code=code)
-
-    # 5. Multi-stack workspace: 1+ named specs or 2+ specs
-    taken: set[str] = set()
-    planned: list[tuple[str, ResolvedSpec]] = []
-    for explicit_name, resolved in parsed:
-        if explicit_name is not None:
-            taken.add(explicit_name)
-            planned.append((explicit_name, resolved))
-        else:
-            planned.append((deduplicate_name(resolved.name, taken), resolved))
-
-    created_list: list[UnitResult] = []
-    exit_code = 0
-    ws_files = ()
-    pending: list[dict[str, object]] = []
-    try:
-        for stack_name, resolved in planned:
-            created, code = create_workspace_unit(
-                plugins,
-                root=target_dir / stack_name,
-                resolved=resolved,
-                mode=UnitMode.stack(target_dir, dry_run=dry_run),
-                branch=branch,
-                pending=pending,
+        if has_own_config:
+            _repaired, code = _repair_and_adopt_single(
+                target_dir, plugins, values=None, dry_run=dry_run
             )
-            created_list.append(created)
-            exit_code = max(exit_code, code)
-    finally:
-        if not dry_run and created_list:
-            index.add(target_dir)
-            ws_files = sync_multi_files(target_dir, plugins)
+            add_res = add_cmd.apply_specs_to_existing(
+                plugins, specs, cwd=target_dir, dry_run=dry_run, values=values
+            )
+            return replace(add_res, exit_code=max(code, add_res.exit_code))
+    else:
+        # A fresh directory
+        _refuse_nested(target_dir, _new_directory_recipe(specs, plugins))
+        if not specs:
+            created, code = _repair_and_adopt_single(
+                target_dir, plugins, values=values, dry_run=dry_run
+            )
+            return AddResult(workspaces=(created,), exit_code=code)
 
-    return AddResult(
-        workspaces=tuple(created_list),
-        workspace_files=ws_files,
-        exit_code=exit_code,
+    # 3. Specs, no `.ow/config.toml`: a fresh directory, or an interrupted `ow init` to resume
+    # (its broken `initializing` worktrees are cleaned up before the refresh).
+    resolved = resolve_specs(plugins, specs)
+    created_one, code = create_workspace_unit(
+        plugins,
+        root=target_dir,
+        resolved=resolved,
+        mode=UnitMode.mono(allow_existing_dir=True, allow_attach=bool(adoptable_locs)),
+        values=values,
+        dry_run=dry_run,
     )
+    return AddResult(workspaces=(created_one,), exit_code=code)

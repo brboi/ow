@@ -29,6 +29,7 @@ def _answers(ws: Workspace):
             return [env] if env is not None else []
         return []
 
+    answers.implementers = lambda hook: ("mise",) if hook == "python_bootstrap" else ()
     return answers
 
 
@@ -183,6 +184,50 @@ def test_odoo_addons_path_order(lab):
         f"{core}/odoo/addons",
     ]
     assert len(paths) == len(set(paths))
+
+
+def _no_answers(hook: str) -> list:
+    return []
+
+
+def test_odoo_odoorc_upgrade_path_lists_upgrade_util_src(lab):
+    """A workspace with upgrade-util gets its `src/` as `upgrade_path`."""
+    root = lab.ws("upg-util")
+    core = root / "community"
+    write_files(core, lab.odoo_files())
+    write_files(root / "upgrade-util", {"src/base/__init__.py": ""})
+    ws = resolved_workspace(root, _repos(("community", core), ("upgrade-util", root / "upgrade-util")))
+
+    assert _odoorc_options(ws, _no_answers)["upgrade_path"] == f"{root}/upgrade-util/src"
+
+
+def test_odoo_odoorc_upgrade_path_lists_util_then_migrations(lab):
+    """With both repos: `upgrade-util/src` first, then `upgrade/migrations`."""
+    root = lab.ws("upg-both")
+    core = root / "community"
+    write_files(core, lab.odoo_files())
+    write_files(root / "upgrade-util", {"src/base/__init__.py": ""})
+    write_files(root / "upgrade", {"migrations/base/__init__.py": ""})
+    ws = resolved_workspace(
+        root,
+        _repos(("community", core), ("upgrade", root / "upgrade"), ("upgrade-util", root / "upgrade-util")),
+    )
+
+    assert _odoorc_options(ws, _no_answers)["upgrade_path"] == (
+        f"{root}/upgrade-util/src,{root}/upgrade/migrations"
+    )
+
+
+def test_odoo_odoorc_upgrade_path_omitted_without_upgrade_dirs(lab):
+    """No upgrade repo, or one without the expected directory: no `upgrade_path` key."""
+    root = lab.ws("upg-none")
+    core = root / "community"
+    write_files(core, lab.odoo_files())
+    write_files(root / "upgrade", {"README.md": ""})
+    ws = resolved_workspace(root, _repos(("community", core), ("upgrade", root / "upgrade")))
+
+    assert "upgrade_path" not in _odoorc_options(ws, _no_answers)
+    assert "upgrade_path" not in _odoorc_options(_core_workspace(lab, name="plain"), _no_answers)
 
 
 def test_odoo_debug_args_default_with_demo_core(lab):
@@ -465,7 +510,11 @@ def test_odoo_debug_args_setting_default_tracks_the_core(lab):
 
 def _odoorc_options(ws: Workspace, answers) -> configparser.SectionProxy:
     python = _answers(ws)
-    result = odoo.ow_generated_files(ws, lambda hook: python(hook) + answers(hook))
+    def combined(hook: str) -> list:
+        return python(hook) + answers(hook)
+
+    combined.implementers = python.implementers
+    result = odoo.ow_generated_files(ws, combined)
     odoorc = next(f for f in files_of(result) if f.path.as_posix() == "odoorc")
     parser = configparser.ConfigParser(interpolation=None)
     parser.read_string(odoorc.data.decode("utf-8"))
@@ -536,6 +585,7 @@ def _managed_answers(dropped: list[str]):
             ]
         return []
 
+    answers.implementers = lambda hook: ()
     return answers
 
 
@@ -594,8 +644,8 @@ def test_generated_files_and_mise_share_the_venv_of_the_merged_python_environmen
     """A second plugin answering `python_environment` moves the venv for odoo's files and mise alike."""
     import types
 
-    from ow.core.plugins import _get_builtins, hookimpl, load_plugins
-    from ow.plugins import mise
+    from ow.core.plugins import hookimpl, load_plugins
+    from ow.plugins import builtin_plugins, mise
     from ow.specs.python_env import PythonEnvironment, resolve_workspace_python
 
     extra = types.ModuleType("extra")
@@ -612,7 +662,7 @@ def test_generated_files_and_mise_share_the_venv_of_the_merged_python_environmen
     extra.python_environment = python_environment
 
     ws = _core_workspace(lab)
-    answers = load_plugins(builtins=(*_get_builtins(), ("extra", extra))).answers(ws)
+    answers = load_plugins(builtins=(*builtin_plugins(), ("extra", extra))).answers(ws)
 
     resolved = resolve_workspace_python(ws, answers)
     assert resolved is not None
@@ -626,3 +676,47 @@ def test_generated_files_and_mise_share_the_venv_of_the_merged_python_environmen
     fragment = tomllib.loads(mise_file.data.decode("utf-8"))
     assert fragment["env"]["_"]["python"]["venv"]["path"] == str(venv.path)
     assert fragment["tools"]["python"] == venv.python_version == "3.11"
+
+
+def _companion_of(*repos):
+    """The base the core repo `expand_workspace_repos` adds beside `repos`."""
+    from ow.plugins.odoo import targets
+
+    expanded = targets.expand_workspace_repos(tuple(repos), {})
+    assert expanded is not None and expanded[0].name == "community"
+    return expanded[0].base
+
+
+def _cloned(lab, name: str, branch: str) -> None:
+    """A bare of `name` whose only branch `branch` is its `origin/HEAD`."""
+    from tests.conftest import make_bare
+
+    bare = make_bare(lab, name, {branch: {f"{name}.txt": "x\n"}}, base=branch)
+    lab.git(bare, "remote", "set-head", "origin", branch)
+
+
+def test_companion_core_takes_the_base_of_the_first_addon_repo_on_a_release_series(lab):
+    from ow.plugin_api import ResolvedRepo
+
+    _cloned(lab, "iap-apps", "18.0")
+    _cloned(lab, "upgrade-util", "master")
+    iap, util = ResolvedRepo(name="iap-apps"), ResolvedRepo(name="upgrade-util")
+
+    assert _companion_of(iap, util) == "origin/18.0"
+    assert _companion_of(util, iap) == "origin/18.0"
+    assert _companion_of(util, ResolvedRepo(name="enterprise", base="origin/17.0")) == "origin/17.0"
+    assert _companion_of(ResolvedRepo(name="enterprise", base="origin/saas-18.3"), iap) == "origin/saas-18.3"
+
+
+def test_companion_core_follows_master_when_no_addon_repo_is_on_a_release_series(lab):
+    from ow.plugin_api import ResolvedRepo
+
+    _cloned(lab, "upgrade-util", "master")
+
+    assert _companion_of(ResolvedRepo(name="upgrade-util")) == "origin/master"
+
+
+def test_companion_core_has_no_base_of_its_own_when_no_addon_base_is_known(lab):
+    from ow.plugin_api import ResolvedRepo
+
+    assert _companion_of(ResolvedRepo(name="enterprise")) is None

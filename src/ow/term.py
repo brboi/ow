@@ -9,6 +9,11 @@ def out(text: str = "") -> None:
     print(text)
 
 
+def err(text: str) -> None:
+    """Write one plain line to stderr."""
+    print(text, file=sys.stderr)
+
+
 def warn(text: str) -> None:
     """Write a warning message to stderr."""
     print(f"warning: {text}", file=sys.stderr)
@@ -24,9 +29,9 @@ def interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
-def confirm(question: str) -> bool:
-    """Prompt for confirmation, return True if user accepts (y/yes), False on EOF."""
-    sys.stdout.write(f"{question} [y/N] ")
+def confirm(question: str, *, default: bool = False) -> bool:
+    """Prompt for confirmation; an empty answer is `default`, EOF is no."""
+    sys.stdout.write(f"{question} {'[Y/n]' if default else '[y/N]'} ")
     sys.stdout.flush()
 
     try:
@@ -41,4 +46,7 @@ def confirm(question: str) -> bool:
     if raw == "":  # EOF
         sys.stdout.write("\n")
         return False
-    return raw.strip().lower() in ("y", "yes")
+    answer = raw.strip().lower()
+    if not answer:
+        return default
+    return answer in ("y", "yes")

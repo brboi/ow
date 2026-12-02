@@ -9,7 +9,7 @@ from ow.core.paths import repos_dir
 from ow.core.plugins import load_plugins
 from ow.core.session import open_session
 from ow.core.workspace import derive_repos
-from tests.conftest import add_repo, init_workspace
+from tests.conftest import add_repo, init_stacks, init_workspace
 
 
 def _session(root):
@@ -85,19 +85,20 @@ def test_relative_worktree_gitdir_is_not_prunable(lab):
     assert locations[0].problem is None
 
 
-def test_unknown_keys_and_rejected_bases_collapse_to_one_warning(lab):
+def test_legacy_keys_and_rejected_bases_collapse_to_one_warning(lab):
     ws = _init_workspace(lab)
     (ws / ".ow" / "config.toml").write_text(
-        'version = 2\n\n[repos]\ncommunity = "x..y"\nextra = "also..bad"\n'
+        'version = 2\n\n[repos]\ncommunity = "x..y"\nextra = "a.."\n'
     )
 
     warnings = [w for w in _session(ws).warnings if ".ow/config.toml" in w]
 
     assert len(warnings) == 1
-    assert "unknown setting version in .ow/config.toml" in warnings[0]
-    assert "`ow config unset version`" in warnings[0]
-    assert "x..y" in warnings[0]
-    assert "also..bad" in warnings[0]
+    assert warnings[0].count("ow init") == 1
+    assert ".ow/config.toml uses the ow 2.x/3.0.0a1 format; run `ow init` to migrate it" in warnings[0]
+    assert "unknown setting version" not in warnings[0]
+    assert "x..y" not in warnings[0]
+    assert "ignoring default base a.. for extra in .ow/config.toml: invalid base" in warnings[0]
 
 
 def test_symlinked_stray_checkout_does_not_crash_open_session(lab):
@@ -142,3 +143,18 @@ def test_index_removes_workspace_indexed_through_symlinked_parent(lab):
     assert res.exit_code == 0, res.stderr
     assert not ws.exists()
     assert index.read() == ()
+
+
+def test_a_stack_name_resolves_to_the_sibling_stack_from_inside_a_stack(lab):
+    """`dev/voip` asking `ow exec phone_service` means `dev/phone_service`, even when other
+    workspaces have a `phone_service` stack too."""
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    for name in ("dev", "other"):
+        root = lab.home / name
+        root.mkdir()
+        init_stacks(lab, root, {"a": ["community@18.0"], "b": ["community@18.0"]})
+
+    result = lab.ow("cd", "b", cwd=lab.home / "dev" / "a" / "community")
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == str((lab.home / "dev" / "b").resolve())

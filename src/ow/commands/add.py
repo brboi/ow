@@ -1,247 +1,68 @@
-"""`ow add` — evolve an initialized workspace by adding repos, attaching PRs, or adding stacks."""
+"""`ow add` — add repos and PRs to one workspace or stack, creating the stack `-s` names when it is new."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ow import term
-from ow.commands._promote import infer_existing_stack_name, promote_to_multi_workspace
-from ow.commands._shared import known_repo_catalog
-from ow.commands._specs import UnitSpec, deduplicate_name, parse_unit_spec
 from ow.commands._workspace import (
     AddResult,
-    UnitMode,
     UnitResult,
-    add_into_workspace,
-    create_workspace_unit,
+    create_workspace_units,
+    existing_unit_job,
+    open_workspace_session,
+    parse_setting_options,
     report_result,
-    resolve_required_spec,
+    resolve_specs,
+    stack_job,
     sync_multi_files,
-    upsert_stack,
 )
 from ow.core import index, stacks
-from ow.core.plugins import ResolvedSpec
-from ow.core.session import Session, global_settings, open_session, workspace_plugins
-from ow.core.workspace import Workspace, find_root
+from ow.core.workspace import derive_repos, find_root
 from ow.errors import UsageError
 
 if TYPE_CHECKING:
     from ow.core.plugins import Plugins
 
 
-def _open_workspace_session(plugins: Plugins, root: Path) -> Session:
-    """Open `root` with `plugins`, already extended with its in-repo plugins by the caller."""
-    session = open_session(
-        str(root), need_workspace=True, plugins=plugins, cwd=root, discover_repo_plugins=False
-    )
-    for warning in session.warnings:
-        term.warn(warning)
-    assert session.workspace is not None
-    return session
-
-
-def _resolve_units(
-    units: Sequence[UnitSpec],
-    plugins: Plugins,
-    *,
-    unnamed_ws: Workspace | None,
-    named_ws: Workspace | None,
-) -> list[tuple[UnitSpec, ResolvedSpec]]:
-    """Resolve each unit with its workspace's settings and plugin enablement.
-
-    `unnamed_ws` serves units added into an existing workspace, `named_ws` the `<name>=<spec>`
-    stack units; a `None` workspace means global settings.
-    """
-    resolved: list[tuple[UnitSpec, ResolvedSpec]] = []
-    for unit in units:
-        ws = named_ws if unit.name is not None else unnamed_ws
-        catalog = known_repo_catalog(plugins, ws)
-        settings = ws.settings if ws is not None else global_settings(plugins)
-        resolved.append((unit, resolve_required_spec(unit.spec, plugins, catalog, settings, ws)))
-    return resolved
-
-
-def _is_empty_mono_workspace(session: Session) -> bool:
-    """Whether a mono-stack workspace has no repos and no workspace-level config."""
-    return (
-        not session.locations
-        and not session.accepted_bases
-        and not session.rejected_bases
-        and not session.workspace_layer.values
-        and not session.workspace_layer.unknown
-        and not session.workspace_layer.wrong_type
-    )
-
-
-def _apply_mono_specs(
+def _add_to_mono_workspace(
     plugins: Plugins,
     ws_root: Path,
-    units: Sequence[UnitSpec],
+    specs: Sequence[str],
     *,
-    branch: str | None,
-    as_name: str | None,
     dry_run: bool,
-    yes: bool,
+    values: Mapping[str, object],
 ) -> AddResult:
-    has_named = any(u.name is not None for u in units)
-    has_unnamed = any(u.name is None for u in units)
-    if has_named and has_unnamed:
-        raise UsageError(
-            "cannot mix named stacks (<name>=<spec>) and unnamed repo specs in a single command"
-        )
-
-    if not has_named:
-        if as_name is not None:
-            raise UsageError(
-                "--as is only used when promoting a mono-stack workspace with <name>=<spec>"
-            )
-        session = _open_workspace_session(plugins, ws_root)
-        parsed_units = _resolve_units(
-            units, plugins, unnamed_ws=session.workspace, named_ws=None
-        )
-        created_list: list[UnitResult] = []
-        exit_code = 0
-        for _unit, resolved in parsed_units:
-            created, code = add_into_workspace(
-                plugins, ws_root, resolved, branch=branch, dry_run=dry_run
-            )
-            created_list.append(created)
-            exit_code = max(exit_code, code)
-        return AddResult(workspaces=tuple(created_list), exit_code=exit_code)
-
-    # Named stack(s) inside a mono-stack workspace -> convert empty workspace or promote to multi-stack.
-    new_names: list[str] = []
-    seen_new: set[str] = set()
-    for unit in units:
-        assert unit.name is not None
-        if unit.name in seen_new:
-            raise UsageError(f"duplicate stack name {unit.name!r}")
-        seen_new.add(unit.name)
-        new_names.append(unit.name)
-
-    session = _open_workspace_session(plugins, ws_root)
-    assert session.workspace is not None
-    empty_mono = _is_empty_mono_workspace(session)
-    if empty_mono and as_name is not None:
-        raise UsageError(
-            "--as is only used when promoting a non-empty mono-stack workspace to multi-stack"
-        )
-
-    parsed_units = _resolve_units(
-        units, plugins, unnamed_ws=None, named_ws=session.workspace
-    )
-
-    pending: list[dict[str, object]] = []
-    if not empty_mono:
-        existing_name = infer_existing_stack_name(session, seen_new, explicit=as_name)
-        moved_root, promo_code = promote_to_multi_workspace(
-            session,
-            existing_name=existing_name,
-            new_names=new_names,
-            dry_run=dry_run,
-            yes=yes,
-            pending=pending,
-        )
-        if promo_code != 0 or (not dry_run and moved_root is None):
-            return AddResult(workspaces=(), exit_code=promo_code)
-
-    created_list = []
-    exit_code = 0
-    ws_files: tuple[Path, ...] = ()
-    try:
-        for unit, resolved in parsed_units:
-            assert unit.name is not None
-            created, code = create_workspace_unit(
-                plugins,
-                root=ws_root / unit.name,
-                resolved=resolved,
-                mode=UnitMode.stack(ws_root, dry_run=dry_run),
-                branch=branch,
-                pending=pending,
-            )
-            created_list.append(created)
-            exit_code = max(exit_code, code)
-    finally:
-        if not dry_run:
-            if empty_mono and any(stacks.is_stack_dir(ws_root / n) for n in new_names):
-                index.add(ws_root)
-            ws_files = sync_multi_files(ws_root, plugins)
-
-    return AddResult(
-        workspaces=tuple(created_list),
-        workspace_files=ws_files,
-        exit_code=exit_code,
-    )
+    ws = open_workspace_session(plugins, ws_root).workspace
+    job = existing_unit_job(ws_root, resolve_specs(plugins, specs, ws), values)
+    created, exit_code = create_workspace_units(plugins, [job], dry_run=dry_run)
+    return AddResult(workspaces=created, exit_code=exit_code)
 
 
-def _apply_multi_specs(
+def _add_to_stack(
     plugins: Plugins,
     multi_root: Path,
-    units: Sequence[UnitSpec],
+    stack: str,
+    specs: Sequence[str],
     *,
-    default_stack: Path | None,
-    taken: set[str],
-    branch: str | None,
     dry_run: bool,
+    values: Mapping[str, object],
 ) -> AddResult:
-    stack_ws = (
-        _open_workspace_session(plugins, default_stack).workspace
-        if default_stack is not None
-        else None
-    )
-    parsed_units = _resolve_units(units, plugins, unnamed_ws=stack_ws, named_ws=None)
-    created_list: list[UnitResult] = []
+    """Add `specs` to stack `stack` of `multi_root`; a stack that does not exist yet is created."""
+    target = multi_root / stack
+    ws = open_workspace_session(plugins, target).workspace if stacks.is_stack_dir(target) else None
+    job = stack_job(multi_root, stack, resolve_specs(plugins, specs, ws), values)
+    created: tuple[UnitResult, ...] = ()
     exit_code = 0
     ws_files: tuple[Path, ...] = ()
-    pending: list[dict[str, object]] = []
-
     try:
-        for unit, resolved in parsed_units:
-            if unit.name is not None:
-                taken.add(unit.name)
-                created, code = upsert_stack(
-                    plugins,
-                    multi_root,
-                    unit.name,
-                    resolved,
-                    branch=branch,
-                    dry_run=dry_run,
-                    pending=pending,
-                )
-            elif default_stack is not None:
-                created, code = add_into_workspace(
-                    plugins,
-                    default_stack,
-                    resolved,
-                    branch=branch,
-                    dry_run=dry_run,
-                    pending=pending,
-                )
-            else:
-                stack_name = deduplicate_name(resolved.name, taken)
-                created, code = upsert_stack(
-                    plugins,
-                    multi_root,
-                    stack_name,
-                    resolved,
-                    branch=branch,
-                    dry_run=dry_run,
-                    pending=pending,
-                )
-            created_list.append(created)
-            exit_code = max(exit_code, code)
+        created, exit_code = create_workspace_units(plugins, [job], dry_run=dry_run)
     finally:
-        if not dry_run:
+        if not dry_run and stacks.is_stack_dir(target):
             index.add(multi_root)
             ws_files = sync_multi_files(multi_root, plugins)
-
-    return AddResult(
-        workspaces=tuple(created_list),
-        workspace_files=ws_files,
-        exit_code=exit_code,
-    )
+    return AddResult(workspaces=created, workspace_files=ws_files, exit_code=exit_code)
 
 
 def apply_specs_to_existing(
@@ -249,93 +70,72 @@ def apply_specs_to_existing(
     specs: Sequence[str],
     *,
     cwd: Path,
-    branch: str | None = None,
-    as_name: str | None = None,
+    stack: str | None = None,
     dry_run: bool = False,
-    yes: bool = False,
+    values: Mapping[str, object] | None = None,
 ) -> AddResult:
-    """Apply `specs` inside an existing mono-stack or multi-stack workspace.
+    """Add `specs` to the workspace or stack `cwd` is in, or to the stack `stack` of its multi-stack workspace.
 
-    `plugins` is the built-in set; every hook below goes through it extended with the
-    workspace's trusted in-repo plugins.
+    `values` are the `-c` settings of the stack it creates; a workspace or stack that exists refuses them.
     """
     ws_root = find_root(cwd)
     multi_stacks = stacks.detect_multi_workspace(cwd) if ws_root is None else None
     if ws_root is None and multi_stacks is None:
-        raise UsageError(
-            "not inside an ow workspace; run `ow init` first (or `ow run --tmp` for an ephemeral run)"
-        )
-    anchor = ws_root if ws_root is not None else multi_stacks[0]
-    plugins, plugin_warnings = workspace_plugins(anchor, plugins)
-    for warning in plugin_warnings:
-        term.warn(warning)
+        raise UsageError("not inside an ow workspace; run `ow init` first")
+    if stack is not None:
+        stacks.validate_name(stack, kind="stack")
+    values = values or {}
 
-    units = [parse_unit_spec(raw, allow_run_args=False) for raw in specs]
-
-    # Context 1: Mono-stack workspace (1 level)
     if ws_root is not None and not stacks.is_stack_dir(ws_root):
-        return _apply_mono_specs(
-            plugins,
-            ws_root,
-            units,
-            branch=branch,
-            as_name=as_name,
-            dry_run=dry_run,
-            yes=yes,
-        )
+        if stack is not None:
+            how = (
+                f"`ow init --multi-stack --move-existing-to {stack}` makes it a multi-stack workspace "
+                f"holding its repos in {stack}"
+                if derive_repos(ws_root)
+                else "`ow init --multi-stack` makes it a multi-stack workspace"
+            )
+            raise UsageError(f"{ws_root.name} is a mono-stack workspace, it has no stacks: {how}")
+        return _add_to_mono_workspace(plugins, ws_root, specs, dry_run=dry_run, values=values)
 
-    if as_name is not None:
-        raise UsageError("--as is only used when promoting a mono-stack workspace to multi-stack")
-
-    # Context 2: Inside a stack of a multi-stack workspace
-    if ws_root is not None and stacks.is_stack_dir(ws_root):
+    if ws_root is not None:
         multi_root = ws_root.parent.resolve()
-        existing = stacks.detect_multi_workspace(multi_root) or ()
-        return _apply_multi_specs(
-            plugins,
-            multi_root,
-            units,
-            default_stack=ws_root,
-            taken={p.name for p in existing},
-            branch=branch,
-            dry_run=dry_run,
+        return _add_to_stack(
+            plugins, multi_root, stack or ws_root.name, specs, dry_run=dry_run, values=values
         )
 
-    # Context 3: At a multi-stack workspace root
     assert multi_stacks is not None
-    return _apply_multi_specs(
-        plugins,
-        cwd.resolve(),
-        units,
-        default_stack=None,
-        taken={p.name for p in multi_stacks},
-        branch=branch,
-        dry_run=dry_run,
-    )
+    if stack is None:
+        names = ", ".join(path.name for path in multi_stacks)
+        raise UsageError(
+            f"{cwd.resolve().name} is a multi-stack workspace: pass -s STACK to say which stack "
+            f"to add to{f' (stacks: {names})' if names else ''}"
+        )
+    return _add_to_stack(plugins, cwd.resolve(), stack, specs, dry_run=dry_run, values=values)
 
 
 def run(
     plugins: Plugins,
     specs: Sequence[str],
     *,
-    branch: str | None = None,
-    as_name: str | None = None,
+    config_options: Sequence[str] = (),
+    stack: str | None = None,
     dry_run: bool = False,
-    yes: bool = False,
     cwd: Path | None = None,
 ) -> int:
-    """Add repos, attach PRs, or add stacks inside an existing workspace."""
-    if not specs:
-        raise UsageError("pass at least one SPEC (e.g. upgrade, enterprise#12345, iap=iap#4321)")
+    """Add repos or attach PRs to the current workspace or stack, or to the stack `stack`.
 
-    base_cwd = (cwd or Path.cwd()).resolve()
+    `config_options` are the `-c KEY=VALUE` settings of the stack it creates.
+    """
+    if not specs:
+        raise UsageError("pass at least one SPEC (e.g. upgrade, enterprise#12345)")
+
+    values = parse_setting_options(plugins, config_options)
     result = apply_specs_to_existing(
         plugins,
         specs,
-        cwd=base_cwd,
-        branch=branch,
-        as_name=as_name,
+        cwd=(cwd or Path.cwd()).resolve(),
+        stack=stack,
         dry_run=dry_run,
-        yes=yes,
+        values=values,
     )
     return report_result(result, create_verb="ready")

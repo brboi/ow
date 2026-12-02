@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ow.core.facts import RepoFacts
-from ow.recipes.rebase import AUTOSTASH_MESSAGE, RebaseInputs, plan_rebase
+from ow.recipes.rebase import AUTOSTASH_MESSAGE, RebaseInputs, plan_adoption, plan_rebase
 
 BRANCH = "18.0-voip-boi"
 UPSTREAM = f"origin/{BRANCH}"
@@ -92,6 +92,34 @@ class TestUpstreamStep:
             )
         )
         assert plan.steps == ()
+
+    def test_local_commits_are_replayed_on_the_upstream_not_left_below_a_copy(self):
+        """A cherry-pick would stack the colleague's copies above my commits: replay mine instead."""
+        plan = _plan(
+            inputs=RebaseInputs(
+                last_taken=TAKEN,
+                last_taken_fast_forward=True,
+                new_upstream_commits=2,
+                has_local_commits=True,
+            )
+        )
+        assert _argvs(plan) == [
+            ("git", "-C", str(WORKTREE), "rebase", "--fork-point", UPSTREAM)
+        ]
+
+    def test_an_upstream_equal_to_the_new_base_has_no_upstream_step(self):
+        """`ow rebase <base>` on a branch tracking that base must not take the base in as a colleague's."""
+        plan = _plan(
+            facts=_facts(upstream=BASE, base=None, explicit_base=None, default_base=None),
+            inputs=RebaseInputs(
+                last_taken=TAKEN,
+                last_taken_fast_forward=True,
+                new_upstream_commits=3,
+                new_base_is_ancestor=True,
+            ),
+            new_base=BASE,
+        )
+        assert all("cherry-pick" not in step.argv for step in plan.steps)
 
     def test_fast_forward_with_new_commits_fast_forwards_the_range(self):
         """The colleague's commits land as they are, named by the SHA they follow."""
@@ -292,3 +320,53 @@ class TestAutostash:
                 f"{TAKEN}..{UPSTREAM}",
             )
         ]
+
+
+class TestAdoption:
+    """A branch created with plain git is recorded the first time `ow rebase` acts on it."""
+
+    def _argvs(self, facts, *, new_base=None):
+        return [step.argv for step in plan_adoption(facts, new_base=new_base)]
+
+    def _config(self, key, value):
+        return ("git", "-C", str(WORKTREE), "config", key, value)
+
+    def test_a_recorded_base_and_an_upstream_need_nothing(self):
+        assert plan_adoption(_facts(), new_base=None) == ()
+
+    def test_an_inferred_base_is_recorded(self):
+        facts = _facts(explicit_base=None, inferred_base="origin/17.0", base="origin/17.0")
+        assert self._argvs(facts) == [self._config(f"branch.{BRANCH}.ow-base", "origin/17.0")]
+
+    def test_the_default_base_is_recorded_when_nothing_is_inferred(self):
+        facts = _facts(explicit_base=None)
+        assert self._argvs(facts) == [self._config(f"branch.{BRANCH}.ow-base", BASE)]
+
+    def test_no_base_records_nothing(self):
+        facts = _facts(explicit_base=None, default_base=None, base=None)
+        assert plan_adoption(facts, new_base=None) == ()
+
+    def test_a_new_base_is_left_to_the_rebase_plan(self):
+        """`plan_rebase` writes `ow-base` itself when the base changes: no second write."""
+        facts = _facts(explicit_base=None)
+        assert plan_adoption(facts, new_base="origin/18.1") == ()
+
+    def test_a_new_base_equal_to_the_current_one_is_recorded_here(self):
+        facts = _facts(explicit_base=None)
+        assert self._argvs(facts, new_base=BASE) == [self._config(f"branch.{BRANCH}.ow-base", BASE)]
+
+    def test_a_branch_without_merge_config_gets_origin_as_its_upstream(self):
+        facts = _facts(upstream_unset=True)
+        refspec = f"+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}"
+        assert self._argvs(facts) == [
+            (
+                "git", "-C", str(WORKTREE), "config", "--fixed-value", "--replace-all",
+                "remote.origin.fetch", refspec, refspec,
+            ),
+            self._config(f"branch.{BRANCH}.remote", "origin"),
+            self._config(f"branch.{BRANCH}.merge", f"refs/heads/{BRANCH}"),
+        ]
+
+    def test_a_detached_head_is_not_adopted(self):
+        facts = _facts(branch=None, upstream=None, explicit_base=None)
+        assert plan_adoption(facts, new_base=None) == ()

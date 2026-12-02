@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from ow.core.paths import venvs_dir
-from tests.conftest import add_repo, init_workspace
+from tests.conftest import add_repo, init_stacks, init_workspace
 from tests.lab import make_executable, read_jsonl
 
 
@@ -105,7 +105,7 @@ def test_exec_without_command_opens_interactive_shell_and_announces_venv_on_stde
     assert records[0]["odoo_rc"] == str(ws / "odoorc")
 
     # Local venv mode announces (local)
-    assert lab.ow("config", "set", "mise.shared_venv", "false", cwd=ws).exit_code == 0
+    assert lab.ow("config", "set", "python.shared_venv", "false", cwd=ws).exit_code == 0
     local_venv = ws / ".venv"
     _install_fake_venv(local_venv, log_path)
     res_local = lab.ow("exec", cwd=ws)
@@ -123,7 +123,7 @@ def test_exec_multi_stack_auto_selects_single_python_stack_and_disambiguates_mul
     # Multi-stack with 1 Python stack (odoo) + 1 non-Python stack (voip): auto-selects odoo
     single_py = lab.home / "one-py"
     single_py.mkdir(parents=True)
-    assert lab.ow("init", "odoo=community@18.0", "voip=voip", cwd=single_py).exit_code == 0
+    init_stacks(lab, single_py, {"odoo": ["community@18.0"], "voip": ["voip"]})
 
     r_auto = lab.ow("exec", "--", "pip", "list", cwd=single_py)
     assert r_auto.exit_code == 0, r_auto.stderr
@@ -135,7 +135,7 @@ def test_exec_multi_stack_auto_selects_single_python_stack_and_disambiguates_mul
     # Multi-stack with 2 Python stacks (odoo, iap): refuses bare root, accepts explicit stack
     two_py = lab.home / "two-py"
     two_py.mkdir(parents=True)
-    assert lab.ow("init", "odoo=community@18.0", "iap=community@18.0", "voip=voip", cwd=two_py).exit_code == 0
+    init_stacks(lab, two_py, {"odoo": ["community@18.0"], "iap": ["community@18.0"], "voip": ["voip"]})
 
     r_ambig = lab.ow("exec", "--", "pip", "list", cwd=two_py)
     assert r_ambig.exit_code == 2
@@ -161,7 +161,7 @@ def test_exec_refuses_non_python_stack_missing_venv_and_syntax_errors(lab):
 
     multi = lab.home / "guard-ws"
     multi.mkdir(parents=True)
-    assert lab.ow("init", "odoo=community@18.0", "voip=voip", cwd=multi).exit_code == 0
+    init_stacks(lab, multi, {"odoo": ["community@18.0"], "voip": ["voip"]})
 
     # Non-Python stack executes commands directly in the stack dir with OW_WORKSPACE set
     log_path = lab.root / "nonpy.jsonl"
@@ -261,17 +261,10 @@ def test_exec_bootstraps_venv_via_mise_and_stamps_requirements_on_stderr(lab):
     assert len(pip_calls_2) == len(pip_calls_1)
 
 
-def test_exec_works_with_mise_python_without_odoo_and_skips_services(lab, monkeypatch):
-    from ow.plugins import _containers as containers
-
-    def fail_if_called():
-        raise AssertionError("ow exec must not touch container services")
-
-    monkeypatch.setattr(containers, "detect_engine", fail_if_called)
-
+def test_exec_works_with_mise_python_without_odoo(lab):
     add_repo(lab, "voip", {"master": {"README.md": "voip\n"}}, base="master")
     ws = init_workspace(lab, "voip", name="py-only", base="master")
-    assert lab.ow("config", "set", "mise.python", "3.12", cwd=ws).exit_code == 0
+    assert lab.ow("config", "set", "python.version", "3.12", cwd=ws).exit_code == 0
 
     local_venv = ws / ".venv"
     log_path = lab.root / "pyonly.jsonl"
@@ -283,3 +276,94 @@ def test_exec_works_with_mise_python_without_odoo_and_skips_services(lab, monkey
     assert rec["virtual_env"] == str(local_venv)
     assert rec["odoo_rc"] is None
     assert rec["argv"] == ["install", "httpx"]
+
+
+def _install_recording_mise(log_path: Path) -> None:
+    """A fake `mise` on the hermetic PATH that records its argv and runs what follows `exec --`."""
+    bin_dir = Path(os.environ["PATH"].split(os.pathsep)[0])
+    fake_mise = bin_dir / "mise"
+    fake_mise.write_text(
+        f"#!{sys.executable}\n"
+        "import json, subprocess, sys\n"
+        f"with open({str(log_path)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['exec', '--']:\n"
+        "    sys.exit(subprocess.call(args[2:]))\n",
+        encoding="utf-8",
+    )
+    make_executable(fake_mise)
+
+
+def test_exec_without_python_environment_goes_through_the_plugin_that_wraps_commands(lab):
+    add_repo(lab, "voip", {"master": {"README.md": "voip\n"}}, base="master")
+    ws = init_workspace(lab, "voip", name="plain", base="master")
+    mise_log = lab.root / "mise.jsonl"
+    marker = lab.root / "ran"
+    _install_recording_mise(mise_log)
+
+    res = lab.ow("exec", "--", "sh", "-c", f"echo wrapped > {marker}", cwd=ws)
+
+    assert res.exit_code == 0, res.stderr
+    assert read_jsonl(mise_log) == [["exec", "--", "sh", "-c", f"echo wrapped > {marker}"]]
+    assert marker.read_text() == "wrapped\n"
+
+    # With the plugin disabled nothing wraps the command: it runs as it is.
+    marker.unlink()
+    assert lab.ow("config", "set", "mise.enabled", "false", cwd=ws).exit_code == 0
+    res = lab.ow("exec", "--", "sh", "-c", f"echo bare > {marker}", cwd=ws)
+
+    assert res.exit_code == 0, res.stderr
+    assert len(read_jsonl(mise_log)) == 1
+    assert marker.read_text() == "bare\n"
+
+
+def test_exec_with_mise_disabled_uses_the_workspace_venv_without_any_other_setting(lab, monkeypatch):
+    """Nothing else builds the shared venv, so with mise off the venv is `<workspace>/.venv`."""
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    ws = init_workspace(lab, "community", name="no-mise")
+    assert lab.ow("config", "set", "mise.enabled", "false", cwd=ws).exit_code == 0
+    log_path = lab.root / "nomise.jsonl"
+    _install_fake_venv(ws / ".venv", log_path)
+    fake_shell = _make_recording_script(lab.root / "bin" / "fake-shell", log_path)
+    monkeypatch.setenv("SHELL", str(fake_shell))
+
+    res = lab.ow("exec", cwd=ws)
+
+    assert res.exit_code == 0, res.stderr
+    assert f"# no-mise: venv {ws / '.venv'} (local)" in res.stderr
+    assert read_jsonl(log_path)[0]["virtual_env"] == str(ws / ".venv")
+
+
+def _exec_env_line(lab, *args: str, cwd: Path) -> str:
+    """What `$OW_ROOT|$OW_STACK|$OW_WORKSPACE` expand to in a command `ow exec <args> --` runs (stdout is not captured)."""
+    out = lab.root / "env-line.txt"
+    out.unlink(missing_ok=True)
+    script = f'echo "$OW_ROOT|${{OW_STACK-unset}}|$OW_WORKSPACE" > {out}'
+    res = lab.ow("exec", *args, "--", "sh", "-c", script, cwd=cwd)
+    assert res.exit_code == 0, res.stderr
+    return out.read_text()
+
+
+def test_exec_exports_the_workspace_variables_of_a_mono_stack_workspace(lab):
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    ws = init_workspace(lab, "community", name="mono")
+    _install_fake_venv(venvs_dir() / "py3.12-18.0", lab.root / "mono.jsonl")
+
+    assert _exec_env_line(lab, cwd=ws) == f"{ws.resolve()}|unset|mono\n"
+
+
+def test_exec_exports_the_multi_stack_root_and_the_stack(lab):
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    add_repo(lab, "voip", {"master": {"README.md": "voip\n"}}, base="master")
+    _install_fake_venv(venvs_dir() / "py3.12-18.0", lab.root / "stack.jsonl")
+    root = lab.home / "multi-env"
+    root.mkdir(parents=True)
+    init_stacks(lab, root, {"odoo": ["community@18.0"], "voip": ["voip"]})
+    expected = f"{root.resolve()}|odoo|odoo\n"
+
+    assert _exec_env_line(lab, cwd=root) == expected
+    assert _exec_env_line(lab, "odoo", cwd=root) == expected
+    assert _exec_env_line(lab, cwd=root / "odoo") == expected
+    # A stack without a Python environment gets the same variables.
+    assert _exec_env_line(lab, "voip", cwd=root) == f"{root.resolve()}|voip|voip\n"

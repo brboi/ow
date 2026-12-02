@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ow.core.paths import repos_dir
-from tests.conftest import add_repo, git_ok, index_bytes, init_workspace, workspace_tree, worktree_refs
+from tests.conftest import add_repo, git_ok, index_bytes, init_stacks, init_workspace, workspace_tree, worktree_refs
 
 
 def _init(lab, *, branch: str | None = None) -> tuple[Path, Path]:
@@ -69,7 +69,8 @@ def test_status_reads_the_upstream_from_branch_config(lab):
     assert result.stdout.splitlines()[0].split("\t")[3] == "origin/18.0-voip (ahead 1, behind 0)"
 
 
-def test_status_shows_an_upstream_whose_remote_ref_is_missing(lab):
+def test_status_shows_an_upstream_not_pushed_yet(lab):
+    """A pre-set upstream whose remote-tracking ref does not exist reads `not pushed`, not an error."""
     ws, _remote = _init(lab, branch="18.0-voip")
     bare = repos_dir() / "community.git"
     lab.git(bare, "config", "branch.18.0-voip.remote", "origin")
@@ -78,7 +79,39 @@ def test_status_shows_an_upstream_whose_remote_ref_is_missing(lab):
     result = lab.ow("status", cwd=ws)
 
     assert result.exit_code == 0
-    assert result.stdout.splitlines()[0].split("\t")[3] == "origin/gone"
+    assert result.stdout.splitlines()[0].split("\t")[3] == "origin/gone (not pushed)"
+
+
+def test_status_infers_the_base_of_a_branch_made_with_plain_git_and_writes_nothing(lab):
+    """No `ow-base`: the series in the name says the base; nothing is recorded by reading it."""
+    ws, _remote = _init(lab)
+    worktree = ws / "community"
+    bare = repos_dir() / "community.git"
+    lab.git(worktree, "switch", "--no-track", "-c", "18.0-fix", "origin/18.0")
+    tree = workspace_tree(ws)
+    refs = worktree_refs(lab, worktree)
+
+    result = lab.ow("status", cwd=ws)
+
+    assert result.exit_code == 0
+    assert result.stdout.splitlines() == [
+        "community\t18.0-fix\torigin/18.0 (inferred)\torigin/18.0-fix (not pushed)\t(even)"
+    ]
+    assert not git_ok(bare, "config", "--get", "branch.18.0-fix.ow-base")
+    assert not git_ok(bare, "config", "--get", "branch.18.0-fix.merge")
+    assert workspace_tree(ws) == tree
+    assert worktree_refs(lab, worktree) == refs
+
+
+def test_status_keeps_the_default_base_when_the_branch_name_names_no_series(lab):
+    ws, _remote = _init(lab)
+    worktree = ws / "community"
+    lab.git(worktree, "switch", "--no-track", "-c", "voip-fix", "origin/18.0")
+
+    result = lab.ow("status", cwd=ws)
+
+    assert result.exit_code == 0
+    assert result.stdout.splitlines()[0].split("\t")[2] == "origin/18.0 (default)"
 
 
 def test_status_during_a_rebase(lab):
@@ -161,7 +194,7 @@ def test_status_multi_stack_tty_dedupes_services_hides_non_odoo_port_and_aligns_
 
     ws = lab.home / "porting"
     ws.mkdir(parents=True)
-    assert lab.ow("init", "odoo=@18.0", "voipstack=voip", cwd=ws).exit_code == 0
+    init_stacks(lab, ws, {"odoo": ["@18.0"], "voipstack": ["voip"]})
 
     # Piped mode: voipstack has no [port ...] and services aren't repeated
     piped = lab.ow("status", cwd=ws)
@@ -182,7 +215,7 @@ def test_status_multi_stack_tty_dedupes_services_hides_non_odoo_port_and_aligns_
     monkeypatch.setattr(
         status_cmd,
         "_collect_plugin_status",
-        lambda plugins, *, ws, facts, spec, offline: [
+        lambda session, *, facts, spec, offline: [
             StatusInfo(plugin="postgres", scope="service", subject="postgres", summary="running on localhost:5432"),
             StatusInfo(plugin="mailsink", scope="service", subject="mailsink", summary="running on smtp://localhost:1025"),
         ],
@@ -200,3 +233,167 @@ def test_status_multi_stack_tty_dedupes_services_hides_non_odoo_port_and_aligns_
     # Empty optional columns (`upstream`, `dirty`, `operation`) do not clutter rows
     assert "(none)" not in out
     assert "dirty" not in out
+
+
+def test_status_shows_the_url_and_log_path_of_a_stack_running_detached_and_neither_once_stopped(lab, monkeypatch):
+    """A running stack's status line carries pid, URL and log path, piped and on a TTY; a stopped one has none."""
+    import sys
+    from io import StringIO
+
+    from ow.commands import status as status_cmd
+    from ow.core import runtime
+    from ow.core.plugins import load_plugins
+
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    multi = lab.home / "multi-up"
+    multi.mkdir(parents=True)
+    init_stacks(lab, multi, {"odoo": ["community@18.0"], "iap": ["community@18.0"]})
+
+    stopped = lab.ow("status", cwd=multi)
+    assert stopped.exit_code == 0, stopped.stderr
+    assert "running" not in stopped.stdout
+    assert "http://localhost" not in stopped.stdout
+    assert "logs:" not in stopped.stdout
+
+    proc = runtime.start_detached(
+        multi, "odoo", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=multi / "odoo", env={}
+    )
+    try:
+        piped = lab.ow("status", cwd=multi)
+        assert piped.exit_code == 0, piped.stderr
+        headers = {line.split()[1]: line for line in piped.stdout.splitlines() if line.startswith("== ")}
+        assert f"running (pid {proc.pid}) · http://localhost:8069 · logs: " in headers["odoo"]
+        assert headers["odoo"].split("logs: ")[1].rstrip(" ]=").endswith("/.ow/logs/odoo.log")
+        assert "running" not in headers["iap"]
+        assert "http://localhost" not in headers["iap"]
+        assert "logs:" not in headers["iap"]
+
+        class _FakeTty(StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        fake_out = _FakeTty()
+        with monkeypatch.context() as patch:
+            patch.setattr("sys.stdout", fake_out)
+            patch.setenv("NO_COLOR", "1")
+            assert status_cmd.run_multi(load_plugins(), multi_root=multi, offline=True) == 0
+        lines = fake_out.getvalue().splitlines()
+        odoo_title = next(line for line in lines if line.startswith("odoo  "))
+        assert odoo_title.startswith(f"odoo  :8069 · running (pid {proc.pid}) · http://localhost:8069 · logs: ")
+        assert odoo_title.endswith("/.ow/logs/odoo.log")
+        assert not any("running" in line for line in lines if line.startswith("iap"))
+        assert sum("logs:" in line for line in lines) == 1
+    finally:
+        runtime.stop_process(multi, proc)
+
+    after = lab.ow("status", cwd=multi)
+    assert "running" not in after.stdout
+    assert "logs:" not in after.stdout
+
+
+def test_status_in_color_marks_running_exited_and_stopped_stacks(lab, monkeypatch):
+    """On a color terminal: green `●` running with its URL, red `✗` exited once, then dim `○`."""
+    import re
+    import sys
+    import time
+    from io import StringIO
+
+    from ow.commands import status as status_cmd
+    from ow.core import runtime
+    from ow.core.plugins import load_plugins
+
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    multi = lab.home / "multi-color"
+    multi.mkdir(parents=True)
+    init_stacks(lab, multi, {"odoo": ["community@18.0"], "iap": ["community@18.0"], "web": ["community@18.0"]})
+
+    class _FakeTty(StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    def titles() -> dict[str, str]:
+        out = _FakeTty()
+        with monkeypatch.context() as patch:
+            patch.setattr("sys.stdout", out)
+            patch.delenv("NO_COLOR", raising=False)
+            assert status_cmd.run_multi(load_plugins(), multi_root=multi, offline=True) == 0
+        plain = [re.sub(r"\033\[[0-9;]*m", "", line) for line in out.getvalue().splitlines()]
+        return {line.split()[1]: line for line in plain if line[:1] and line[0] in "●✗○"}
+
+    running = runtime.start_detached(
+        multi, "odoo", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=multi / "odoo", env={}
+    )
+    crashed = runtime.start_detached(
+        multi, "iap", [sys.executable, "-c", "import time; time.sleep(0.5)"], cwd=multi / "iap", env={}
+    )
+    try:
+        deadline = time.monotonic() + 5
+        while runtime.is_alive(crashed) and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        first = titles()
+        assert re.match(rf"● odoo +running +http://localhost:\d+ +pid {running.pid} · logs: .*odoo\.log$", first["odoo"])
+        assert re.match(r"✗ iap +exited +see logs: .*iap\.log$", first["iap"])
+        assert first["web"].startswith("○ web")
+
+        assert titles()["iap"].startswith("○ iap")  # an exit is reported once
+    finally:
+        runtime.stop_process(multi, running)
+
+
+def test_status_lists_the_services_a_running_stack_reports_through_run_status(lab, monkeypatch):
+    import re
+    import sys
+    from io import StringIO
+
+    from ow.commands import status as status_cmd
+    from ow.core import runtime
+    from ow.core.plugins import load_plugins
+
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    multi = lab.home / "multi-svc"
+    multi.mkdir(parents=True)
+    init_stacks(lab, multi, {"odoo": ["community@18.0"], "iap": ["community@18.0"]})
+    script = "printf 'running\\twazo main\\thttp://localhost:8480\\nstopped\\thomer\\tdev sip up\\n'"
+    assert lab.ow("config", "set", "run.status", script, cwd=multi / "odoo").exit_code == 0
+
+    idle = lab.ow("status", cwd=multi)
+    assert "wazo main" not in idle.stdout  # only asked while the stack runs
+
+    proc = runtime.start_detached(
+        multi, "odoo", [sys.executable, "-c", "import time; time.sleep(60)"], cwd=multi / "odoo", env={}
+    )
+    try:
+        piped = lab.ow("status", cwd=multi)
+        assert "# odoo: wazo main running http://localhost:8480" in piped.stdout
+        assert "# odoo: homer stopped dev sip up" in piped.stdout
+
+        class _FakeTty(StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        out = _FakeTty()
+        with monkeypatch.context() as patch:
+            patch.setattr("sys.stdout", out)
+            patch.delenv("NO_COLOR", raising=False)
+            assert status_cmd.run_multi(load_plugins(), multi_root=multi, offline=True) == 0
+        plain = [re.sub(r"\033\[[0-9;]*m", "", line) for line in out.getvalue().splitlines()]
+        assert "  ● wazo main  running  http://localhost:8480" in plain
+        assert "  ○ homer      stopped  dev sip up" in plain
+    finally:
+        runtime.stop_process(multi, proc)
+
+
+def test_status_hides_the_port_of_a_stack_ow_never_runs(lab):
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    multi = lab.home / "multi-code"
+    multi.mkdir(parents=True)
+    init_stacks(lab, multi, {"odoo": ["community@18.0"], "code": ["community@18.0"]})
+    assert lab.ow("config", "set", "run.enabled", "false", cwd=multi / "code").exit_code == 0
+
+    headers = {
+        line.split()[1]: line for line in lab.ow("status", cwd=multi).stdout.splitlines() if line.startswith("== ")
+    }
+
+    assert "[port " in headers["odoo"]
+    assert headers["code"] == f"== code ({(multi / 'code').resolve()}) =="

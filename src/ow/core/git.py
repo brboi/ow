@@ -175,6 +175,18 @@ def remotes(bare: Path) -> tuple[str, ...]:
     return tuple(result.stdout.split())
 
 
+def origin_head(bare: Path) -> str | None:
+    """The branch `origin/HEAD` points at in `bare`, or None when it is unset."""
+    result = run(["git", "-C", str(bare), "symbolic-ref", "refs/remotes/origin/HEAD"])
+    if result.returncode != 0:
+        return None
+    ref = result.stdout.strip()
+    prefix = "refs/remotes/origin/"
+    if ref.startswith(prefix) and len(ref) > len(prefix):
+        return ref[len(prefix):]
+    return None
+
+
 def auth_hint(stderr: str) -> str | None:
     """One-line hint for an ssh/https auth failure, or None."""
     text = stderr.lower()

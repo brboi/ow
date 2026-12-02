@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -24,7 +24,7 @@ class Repo:
     name: str
     path: Path  # absolute worktree path
     branch: str | None  # None = detached
-    base: str | None  # explicit_base or default_base
+    base: str | None  # explicit_base, else inferred_base, else default_base
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,13 @@ class RepoLocation:
     branch: str | None  # None = detached or unknown
     explicit_base: str | None
     head: str | None  # SHA when detached, else None
+    # What a plugin read off the branch name; looked up only when the branch has no `ow-base`.
+    inferred_base: str | None = None
+
+    @property
+    def base(self) -> str | None:
+        """The base the repo is measured against: the recorded one, else the inferred, else the default."""
+        return self.explicit_base or self.inferred_base or self.default_base
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -75,7 +82,8 @@ def find_root(start: Path | None = None) -> Path | None:
     while True:
         cfg = current / ".ow" / "config.toml"
         if cfg.exists():
-            if stack_names := config.stack_names_in_config(cfg):
+            if config.declares_stacks(cfg):
+                stack_names = config.stack_names_in_config(cfg)
                 if resolved_start == current:
                     return None
                 try:
@@ -96,12 +104,15 @@ def find_root(start: Path | None = None) -> Path | None:
 
 
 def derive_repos(
-    root: Path, default_bases: Mapping[str, str] | None = None
+    root: Path,
+    default_bases: Mapping[str, str] | None = None,
+    infer_base: Callable[[str, str], str | None] | None = None,
 ) -> tuple[RepoLocation, ...]:
     """Repos whose `.git` file points at `<repos_dir>/<name>.git/worktrees/<id>`.
 
     Ordered by `default_bases` keys first, then by directory name. When two
     directories point at the same bare, the first wins; the other is a stray.
+    `infer_base(repo, branch)` answers for a branch without `ow-base`.
     """
     if default_bases is None:
         default_bases = {}
@@ -205,6 +216,10 @@ def derive_repos(
                 except (GitFailed, OSError):
                     explicit_base = None
 
+            inferred_base = None
+            if branch and not problem and explicit_base is None and infer_base is not None:
+                inferred_base = infer_base(name, branch)
+
             locations.append(
                 RepoLocation(
                     name=name,
@@ -216,6 +231,7 @@ def derive_repos(
                     branch=branch,
                     explicit_base=explicit_base,
                     head=head,
+                    inferred_base=inferred_base,
                 )
             )
 
@@ -250,7 +266,7 @@ def build_workspace(
             name=loc.name,
             path=loc.path,
             branch=loc.branch,
-            base=loc.explicit_base or loc.default_base,
+            base=loc.base,
         )
         for loc in locations
     )
@@ -271,7 +287,7 @@ def _entry_kind(path: Path) -> Literal["workspace", "multi"] | None:
 
     cfg = path / ".ow" / "config.toml"
     if cfg.exists():
-        if config.stack_names_in_config(cfg):
+        if config.declares_stacks(cfg):
             return "multi" if detect_multi_workspace(path) else None
         return "workspace"
     if path.is_dir() and is_stack_dir(path):
@@ -287,11 +303,12 @@ def resolve_target_root(
     Supports:
     - implicit `cwd` lookup (mono-stack workspace via `find_root`, or multi-stack root via `detect_multi_workspace`);
     - direct child or filesystem path (prioritizing `./<stack>` inside a multi-stack workspace);
+    - a sibling stack when `cwd` is inside a stack of a multi-stack workspace;
     - `<workspace>/<stack>` disambiguation against the index;
     - indexed workspace name (mono-stack or multi-stack);
     - unique stack name across indexed multi-stack workspaces.
     """
-    from ow.core.stacks import detect_multi_workspace, is_stack_dir
+    from ow.core.stacks import detect_multi_workspace, is_stack_dir, parent_multi_workspace
 
     if cwd is None:
         cwd = Path.cwd()
@@ -313,6 +330,11 @@ def resolve_target_root(
     cand_kind = _entry_kind(candidate)
     if cand_kind is not None:
         return candidate.resolve(), cand_kind
+
+    if "/" not in workspace and (here := find_root(cwd)) is not None:
+        multi = parent_multi_workspace(here)
+        if multi is not None and (kind := _entry_kind(multi / workspace)) is not None:
+            return (multi / workspace).resolve(), kind
 
     # `<workspace>/<stack>` disambiguation against indexed multi-stack workspaces
     if (

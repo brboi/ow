@@ -1,4 +1,4 @@
-"""`ow retarget`: guarded multi-repo replay onto each repo's base, or onto a new base ref."""
+"""`ow rebase`: guarded multi-repo update onto each repo's base, or a series change onto a new base ref."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from ow.core.refresh import refresh_after
 from ow.core.session import Session
 from ow.recipes.fetch import FETCH_FAILED, fetch_then_gather
 from ow.recipes.preflight import refusal
-from ow.recipes.rebase import gather_rebase, plan_is_fast_forward, plan_rebase
+from ow.recipes.rebase import gather_rebase, plan_adoption, plan_is_fast_forward, plan_rebase
 
 
 def _split_base(ref: str, repo: str) -> tuple[str, str]:
@@ -174,7 +174,7 @@ def run(
     dry_run: bool,
     yes: bool,
 ) -> int:
-    """CLI entrypoint for `ow retarget`."""
+    """CLI entrypoint for `ow rebase`."""
     _outcome, code = execute(
         session,
         only=only,
@@ -188,7 +188,7 @@ def run(
 
 
 def _new_base(session: Session, only: Sequence[str], base: str | None) -> str | None:
-    """`--base` as a fully qualified ref, parsed against the selected repos' remotes."""
+    """The BASE argument as a fully qualified ref, parsed against the selected repos' remotes."""
     if base is None:
         return None
     remotes = {
@@ -212,7 +212,7 @@ def _plan(
     if failures.get(facts.name) is not None:
         return RepoPlan(facts.name, refusal=FETCH_FAILED)
 
-    plan = plan_rebase(
+    moves = plan_rebase(
         facts,
         gather_rebase(facts, new_base=new_base),
         new_base=new_base,
@@ -220,11 +220,11 @@ def _plan(
     )
     refused = refusal(
         facts,
-        "retarget",
-        autostash=autostash or not plan.steps,
+        "rebase",
+        autostash=autostash or not moves.steps,
         root=root,
         has_target_base=new_base is not None,
     )
     if refused is not None:
         return RepoPlan(facts.name, refusal=refused)
-    return plan
+    return RepoPlan(facts.name, steps=(*moves.steps, *plan_adoption(facts, new_base=new_base)))
