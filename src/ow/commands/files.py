@@ -43,9 +43,7 @@ def run(session: Session, *, diff: bool) -> int:
     if session.workspace.is_stack:
         parent = stacks.parent_multi_workspace(session.workspace.root)
         if parent is not None:
-            loaded = stacks.load_multi_workspace(
-                parent, session.plugins, discover_repo_plugins=False
-            )
+            loaded = stacks.load_multi_workspace(parent, session.plugins)
             multi = loaded[0] if loaded is not None else None
     projection = (
         refresh.project(session.workspace, session.plugins, multi=multi)

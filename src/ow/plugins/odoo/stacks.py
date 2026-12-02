@@ -4,16 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from ow.core import config
-from ow.core.plugins import StackInfo
 from ow.core.stacks import next_free_port
+from ow.plugin_api import StackInfo, Workspace
 from ow.plugins._odoo_repos import ODOO_CORE_NAMES
 from ow.plugins.odoo.release import get_core, is_odoo_core
-
-if TYPE_CHECKING:
-    from ow.core.workspace import Workspace
 
 _PORT_KEYS = ("odoo.http_port", "odoo.gevent_port")
 
@@ -40,17 +37,16 @@ def stack_values(
     ws: Workspace | None,
     ws_values: Mapping[str, object],
     siblings: Sequence[Workspace],
-    pending: Sequence[Mapping[str, object]],
     global_settings: Mapping[str, object],
     *,
     repo_paths: Sequence[Path] | None = None,
     repo_names: Sequence[str] | None = None,
 ) -> dict[str, object] | None:
-    """Pin `odoo.http_port` and `odoo.gevent_port` (non-colliding), and `odoo.db_name` on promotion.
+    """Pin `odoo.http_port` and `odoo.gevent_port` (non-colliding), and `odoo.db_name` on conversion.
 
-    Stacks without an Odoo core checkout receive nothing. A promoted workspace (`ws`) keeps its
-    current database name and ports; a new stack gets the next free ports not used by `siblings`,
-    `pending` stacks or its own explicit values, counting up from the resolved global port.
+    Stacks without an Odoo core checkout receive nothing. A converted workspace (`ws`) keeps its
+    current database name and ports; a new stack gets the next free ports not used by `siblings`
+    or its own explicit values, counting up from the resolved global port.
     """
     if ws_values.get("odoo.enabled") is False:
         return None
@@ -65,7 +61,7 @@ def stack_values(
         )
 
     used_ports: set[int] = set()
-    for settings in (*(s.settings for s in siblings), *pending, ws_values):
+    for settings in (*(s.settings for s in siblings), ws_values):
         for key in _PORT_KEYS:
             if (port := config.as_int(settings.get(key))) is not None:
                 used_ports.add(port)
@@ -81,13 +77,6 @@ def stack_values(
         pinned[key] = port
         used_ports.add(port)
     return pinned or None
-
-
-def stack_name(ws: Workspace) -> str | None:
-    """`odoo` when `ws` contains an Odoo core checkout."""
-    if any(is_odoo_core(repo.path) for repo in ws.repos):
-        return "odoo"
-    return None
 
 
 def stack_info(ws: Workspace) -> StackInfo | None:

@@ -1,14 +1,14 @@
-"""`ow run` scenarios: single TTY execution, multi-process runner, SPEC:"ARGS", and `--tmp`."""
+"""`ow run` scenarios: single TTY execution, multi-process runner, and WS:"ARGS"."""
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
-from ow.core import index
-from ow.core.paths import repos_dir, venvs_dir
-from tests.conftest import add_repo, init_workspace
+from ow.core.paths import venvs_dir
+from tests.conftest import add_repo, init_stacks, init_workspace
 from tests.lab import make_executable, make_fake_engine, read_jsonl
 
 
@@ -51,14 +51,14 @@ def test_run_installs_requirements_once_for_real_venv_with_pyvenv_cfg(lab):
     )
     make_executable(py)
 
-    r1 = lab.ow("run", cwd=ws)
+    r1 = lab.ow("run", "-fg", cwd=ws)
     assert r1.exit_code == 0, r1.stderr + r1.stdout
     assert (venv_dir / ".ow-requirements.sha256").is_file()
     pip_calls_1 = [json.loads(line) for line in pip_log.read_text().splitlines()]
     assert any(call[:3] == ["-m", "pip", "install"] for call in pip_calls_1)
 
     # Second run skips pip install because the requirements hash is stamped.
-    r2 = lab.ow("run", cwd=ws)
+    r2 = lab.ow("run", "-fg", cwd=ws)
     assert r2.exit_code == 0, r2.stderr + r2.stdout
     pip_calls_2 = [json.loads(line) for line in pip_log.read_text().splitlines()]
     assert len(pip_calls_2) == len(pip_calls_1)
@@ -86,12 +86,11 @@ def test_run_inside_workspace_passes_args_and_odoorc(lab):
     ]
 
 
-def test_run_external_pr_without_tmp_refuses_and_guides_user(lab):
+def test_run_refuses_a_spec_and_names_the_unknown_workspace(lab):
     add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
     res = lab.ow("run", "enterprise#12345", cwd=lab.home)
     assert res.exit_code == 2
-    assert "--tmp" in res.stderr
-    assert "ow init" in res.stderr
+    assert res.stderr.splitlines() == ["error: unknown workspace or stack 'enterprise#12345'"]
 
 
 def test_run_multi_stack_root_launches_all_runnable_stacks_and_skips_voip(lab):
@@ -101,14 +100,14 @@ def test_run_multi_stack_root_launches_all_runnable_stacks_and_skips_voip(lab):
 
     ws = lab.home / "review-stack"
     ws.mkdir(parents=True)
-    assert lab.ow("init", "odoo=community@18.0", "iap=community@18.0", "voip=voip", cwd=ws).exit_code == 0
+    init_stacks(lab, ws, {"odoo": ["community@18.0"], "iap": ["community@18.0"], "voip": ["voip"]})
 
     log_path = lab.root / "runs.jsonl"
     _install_fake_venv_python(venvs_dir() / "py3.12-18.0", log_path)
 
-    res = lab.ow("run", cwd=ws)
+    res = lab.ow("run", "-fg", cwd=ws)
     assert res.exit_code == 0, res.stderr + res.stdout
-    assert "voip: no runner available, skipping" in res.stdout
+    assert re.search(r"^voip\s+\(nothing to run\)$", res.stdout, re.MULTILINE)
     assert "[odoo] hello from fake odoo" in res.stdout
     assert "[iap] hello from fake odoo" in res.stdout
 
@@ -123,92 +122,18 @@ def test_run_multi_stack_per_stack_colon_args(lab):
     add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
     ws = lab.home / "per-args"
     ws.mkdir(parents=True)
-    assert lab.ow("init", "odoo=community@18.0", "iap=community@18.0", cwd=ws).exit_code == 0
+    init_stacks(lab, ws, {"odoo": ["community@18.0"], "iap": ["community@18.0"]})
 
     log_path = lab.root / "runs.jsonl"
     _install_fake_venv_python(venvs_dir() / "py3.12-18.0", log_path)
 
-    res = lab.ow("run", 'odoo:-d plop -i voip_hr', 'iap:-i phone_service', cwd=ws)
+    res = lab.ow("run", "-fg", 'odoo:-d plop -i voip_hr', 'iap:-i phone_service', cwd=ws)
     assert res.exit_code == 0, res.stderr + res.stdout
 
     runs = read_jsonl(log_path)
     by_rc = {r["odoo_rc"]: r["argv"] for r in runs}
     assert by_rc[str(ws / "odoo" / "odoorc")][-4:] == ["-d", "plop", "-i", "voip_hr"]
     assert by_rc[str(ws / "iap" / "odoorc")][-2:] == ["-i", "phone_service"]
-
-
-def test_run_tmp_multi_pr_with_optional_names_colon_args_distinct_ports_and_cleanup(lab):
-    """`ow run --tmp` runs multiple PR specs with per-target args, auto names, distinct ports, and cleans up."""
-    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
-    ent_remote = add_repo(lab, "enterprise", {"18.0": {"ent/__manifest__.py": "{}"}})
-    ent_collab = lab.collaborator("mic", of=ent_remote)
-    ent_collab.commit({"ent/tmp.py": "ok = 1\n"}, message="tmp", branch="18.0-voip-tmp")
-    ent_collab.push("18.0-voip-tmp")
-    lab.publish_pr(ent_remote, 888, "18.0-voip-tmp")
-
-    iap_remote = add_repo(lab, "iap", {"18.0": {"iap_mod/__manifest__.py": "{}"}})
-    iap_collab = lab.collaborator("bob", of=iap_remote)
-    iap_collab.commit({"iap_mod/tmp.py": "ok = 1\n"}, message="iap tmp", branch="18.0-iap-tmp")
-    iap_collab.push("18.0-iap-tmp")
-    lab.publish_pr(iap_remote, 333, "18.0-iap-tmp")
-    lab.git(repos_dir() / "iap.git", "config", "ow.github-repo", "odoo/iap-apps")
-
-    lab.fake_gh(
-        [
-            {
-                "repo": "odoo/enterprise",
-                "number": 888,
-                "title": "Temp Ent PR",
-                "url": "https://github.com/odoo/enterprise/pull/888",
-                "state": "OPEN",
-                "isDraft": False,
-                "headRefName": "18.0-voip-tmp",
-                "baseRefName": "18.0",
-            },
-            {
-                "repo": "odoo/iap-apps",
-                "number": 333,
-                "title": "Temp IAP PR",
-                "url": "https://github.com/odoo/iap-apps/pull/333",
-                "state": "OPEN",
-                "isDraft": False,
-                "headRefName": "18.0-iap-tmp",
-                "baseRefName": "18.0",
-            },
-        ]
-    )
-    log_path = lab.root / "runs.jsonl"
-    _install_fake_venv_python(venvs_dir() / "py3.12-18.0", log_path)
-
-    parent = lab.home / "scratch"
-    parent.mkdir(parents=True)
-
-    result = lab.ow(
-        "run",
-        "--tmp",
-        'https://github.com/odoo/enterprise/pull/888:-d plop -i voip_hr',
-        'iap#333:-i phone_service',
-        cwd=parent,
-    )
-    assert result.exit_code == 0, result.stderr + result.stdout
-    assert "[18.0-voip-tmp]" in result.stdout
-    assert "[18.0-iap-tmp]" in result.stdout
-
-    runs = read_jsonl(log_path)
-    assert len(runs) == 2
-    argvs = [r["argv"] for r in runs]
-    assert any(a[-4:] == ["-d", "plop", "-i", "voip_hr"] for a in argvs)
-    assert any(a[-2:] == ["-i", "phone_service"] for a in argvs)
-
-    # Nothing left in cwd, index, bare worktrees, local PR branches, or ephemeral PR refs
-    assert list(parent.iterdir()) == []
-    assert index.read() == ()
-    wt_list = lab.git(repos_dir() / "enterprise.git", "worktree", "list", "--porcelain")
-    assert "18.0-voip-tmp" not in wt_list
-    branches = lab.git(repos_dir() / "enterprise.git", "for-each-ref", "--format=%(refname:short)", "refs/heads/")
-    assert "18.0-voip-tmp" not in branches.splitlines()
-    pr_refs = lab.git(repos_dir() / "enterprise.git", "for-each-ref", "--format=%(refname)", "refs/ow/pr/")
-    assert "refs/ow/pr/888" not in pr_refs.splitlines()
 
 
 def test_run_forwards_positional_subcommand_after_double_dash(lab):
@@ -230,25 +155,23 @@ def test_run_forwards_positional_subcommand_after_double_dash(lab):
     assert runs[1]["argv"][-2:] == ["shell", "--no-http"]
 
 
-def test_split_run_args_handles_host_port_urls():
-    from ow.commands._specs import split_run_args
+def test_split_stack_args_cuts_the_arguments_at_the_first_colon():
+    import pytest
 
-    assert split_run_args("https://my.runbot:8069/runbot/bundle/1") == (
-        "https://my.runbot:8069/runbot/bundle/1",
+    from ow.commands.run import _split_stack_args
+    from ow.errors import UsageError
+
+    assert _split_stack_args("odoo") == ("odoo", ())
+    assert _split_stack_args("odoo:") == ("odoo", ())
+    assert _split_stack_args("https://github.com/odoo/odoo/pull/1") == (
+        "https://github.com/odoo/odoo/pull/1",
         (),
     )
-    assert split_run_args("my.runbot:8069/runbot/bundle/1") == (
-        "my.runbot:8069/runbot/bundle/1",
-        (),
-    )
-    assert split_run_args("rb=my.runbot:8069/runbot/bundle/1:-i sale") == (
-        "rb=my.runbot:8069/runbot/bundle/1",
-        ("-i", "sale"),
-    )
-    assert split_run_args("https://my.runbot:8069/runbot/bundle/1:-d test") == (
-        "https://my.runbot:8069/runbot/bundle/1",
-        ("-d", "test"),
-    )
+    assert _split_stack_args('odoo:-d plop -i "a b"') == ("odoo", ("-d", "plop", "-i", "a b"))
+    with pytest.raises(UsageError, match="missing workspace before ':'"):
+        _split_stack_args(":-d x")
+    with pytest.raises(UsageError, match="invalid arguments"):
+        _split_stack_args('odoo:-d "x')
 
 
 def test_run_multi_fail_fast_terminates_siblings_and_prints_summary(lab):
@@ -257,7 +180,7 @@ def test_run_multi_fail_fast_terminates_siblings_and_prints_summary(lab):
     add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
     ws = lab.home / "ff-ws"
     ws.mkdir(parents=True)
-    assert lab.ow("init", "fast=community@18.0", "slow=community@18.0", cwd=ws).exit_code == 0
+    init_stacks(lab, ws, {"fast": ["community@18.0"], "slow": ["community@18.0"]})
 
     venv_py = venvs_dir() / "py3.12-18.0" / "bin" / "python"
     venv_py.parent.mkdir(parents=True, exist_ok=True)
@@ -274,7 +197,7 @@ def test_run_multi_fail_fast_terminates_siblings_and_prints_summary(lab):
     make_executable(venv_py)
 
     t0 = time.monotonic()
-    res = lab.ow("run", "--fail-fast", "fast:--fail", "slow:--sleep", cwd=ws)
+    res = lab.ow("run", "-fg", "--fail-fast", "fast:--fail", "slow:--sleep", cwd=ws)
     elapsed = time.monotonic() - t0
 
     assert res.exit_code == 1
@@ -283,22 +206,11 @@ def test_run_multi_fail_fast_terminates_siblings_and_prints_summary(lab):
     assert "fast: exit 1" in res.stdout
 
 
-def test_run_ephemeral_pr_ref_cleanup_matches_full_slug(lab):
-    from ow.commands.run import _branch_uses_pr_ref
-
-    add_repo(lab, "enterprise", {"18.0": {"ent/__manifest__.py": "{}"}})
-    bare = repos_dir() / "enterprise.git"
-    lab.git(bare, "branch", "feat", "origin/18.0")
-    lab.git(bare, "config", "branch.feat.ow-pr", "other/enterprise#888")
-
-    assert _branch_uses_pr_ref(bare, "refs/ow/pr/888", pr="odoo/enterprise#888") is False
-    assert _branch_uses_pr_ref(bare, "refs/ow/pr/888", pr="other/enterprise#888") is True
-
-
-def test_run_named_spec_without_tmp_suggests_tmp_command(lab):
-    res = lab.ow("run", "iap=iap#1", cwd=lab.home)
-    assert res.exit_code == 2
-    assert "ow run --tmp iap=iap#1" in res.stderr
+def test_run_has_no_tmp_option_any_more(lab):
+    for option in ("--tmp", "--ephemeral"):
+        res = lab.ow("run", option, "community@18.0", cwd=lab.home)
+        assert res.exit_code == 2, option
+        assert option in res.stderr, option
 
 
 def test_run_reset_drops_database_and_filestore_via_postgres_container(lab, monkeypatch):
@@ -316,7 +228,7 @@ def test_run_reset_drops_database_and_filestore_via_postgres_container(lab, monk
     log_path = lab.root / "runs.jsonl"
     _install_fake_venv_python(venvs_dir() / "py3.12-18.0", log_path)
 
-    res = lab.ow("run", "--reset", "-y", cwd=ws)
+    res = lab.ow("run", "-fg", "--reset", "-y", cwd=ws)
     assert res.exit_code == 0, res.stderr + res.stdout
     assert not filestore.exists()
     assert "# reset-ws: dropped database 'reset-ws' and filestore" in res.stdout
@@ -405,7 +317,7 @@ def test_run_reset_shows_host_port_db_and_asks_before_dropping(lab, monkeypatch)
     assert not any("DROP DATABASE" in c[-1] for c in calls)
     assert not log_path.exists()
 
-    accepted = lab.ow("run", "--reset", cwd=ws, input="y\n")
+    accepted = lab.ow("run", "-fg", "--reset", cwd=ws, input="y\n")
     assert accepted.exit_code == 0, accepted.stderr + accepted.stdout
     assert any('DROP DATABASE IF EXISTS "ask-reset" WITH (FORCE);' in c[-1] for c in calls)
     assert len(read_jsonl(log_path)) == 1
@@ -420,10 +332,10 @@ def test_run_reset_multi_stack_only_resets_targeted_stack(lab, monkeypatch):
     add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
     multi = lab.home / "multi-reset"
     multi.mkdir(parents=True)
-    assert lab.ow("init", "odoo=community@18.0", "iap=community@18.0", cwd=multi).exit_code == 0
+    init_stacks(lab, multi, {"odoo": ["community@18.0"], "iap": ["community@18.0"]})
 
     for stack_name in ("odoo", "iap"):
-        fs = multi / stack_name / ".odoo" / "filestore" / stack_name
+        fs = multi / stack_name / ".odoo" / "filestore" / f"multi-reset-{stack_name}"
         fs.mkdir(parents=True)
         (fs / "a.bin").write_bytes(b"1")
 
@@ -432,11 +344,11 @@ def test_run_reset_multi_stack_only_resets_targeted_stack(lab, monkeypatch):
 
     res = lab.ow("run", "--reset", "-y", "odoo", cwd=multi)
     assert res.exit_code == 0, res.stderr + res.stdout
-    assert not (multi / "odoo" / ".odoo" / "filestore" / "odoo").exists()
-    assert (multi / "iap" / ".odoo" / "filestore" / "iap").exists()
+    assert not (multi / "odoo" / ".odoo" / "filestore" / "multi-reset-odoo").exists()
+    assert (multi / "iap" / ".odoo" / "filestore" / "multi-reset-iap").exists()
     drop_sqls = [c[-1] for c in calls if c[:3] == ["docker", "exec", "ow-postgres"] and "DROP DATABASE" in c[-1]]
-    assert any('"odoo"' in s for s in drop_sqls)
-    assert not any('"iap"' in s for s in drop_sqls)
+    assert any('"multi-reset-odoo"' in s for s in drop_sqls)
+    assert not any('"multi-reset-iap"' in s for s in drop_sqls)
 
 
 def test_run_refreshes_stale_generated_files_when_postgres_port_changes(lab, monkeypatch):
@@ -457,13 +369,104 @@ def test_run_refreshes_stale_generated_files_when_postgres_port_changes(lab, mon
     log_path = lab.root / "runs.jsonl"
     _install_fake_venv_python(venvs_dir() / "py3.12-18.0", log_path)
 
-    res = lab.ow("run", cwd=ws)
+    res = lab.ow("run", "-fg", cwd=ws)
     assert res.exit_code == 0, res.stderr + res.stdout
     assert "# refreshed odoorc" in res.stdout
     assert "db_port = 5433" in (ws / "odoorc").read_text()
     assert len(read_jsonl(log_path)) == 1
 
     # A second `ow run` with the same port does not rewrite or print `# refreshed`.
-    res2 = lab.ow("run", cwd=ws)
+    res2 = lab.ow("run", "-fg", cwd=ws)
     assert res2.exit_code == 0, res2.stderr + res2.stdout
     assert "# refreshed" not in res2.stdout
+
+
+def test_run_refuses_a_token_naming_no_indexed_workspace_whatever_it_looks_like(lab):
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    init_workspace(lab, "community", name="known")
+
+    # Every token that names no indexed workspace or stack is refused, with or without a symbol in it.
+    for token in ("enterprise#123", "https://github.com/odoo/odoo/pull/1", "nosuchworkspace", "a/b"):
+        res = lab.ow("run", token, cwd=lab.home)
+        assert res.exit_code == 2, token
+        assert res.stderr.splitlines() == [f"error: unknown workspace or stack {token!r}"], token
+
+
+def test_run_warns_when_another_odoo_workspace_uses_the_same_database(lab):
+    """Issue #98: two Odoo workspaces on one database each see half of the attachments."""
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    add_repo(lab, "tools", {"main": {"README.md": "tools\n"}}, base="main")
+    first = init_workspace(lab, "community", name="one")
+    second = init_workspace(lab, "community", name="two")
+    # Not an Odoo workspace: its `odoo.db_name` (`one`, from its name) runs no database.
+    lab.ws("elsewhere").mkdir()
+    assert lab.ow("init", "tools@main", cwd=lab.ws("elsewhere")).exit_code == 0
+    (lab.ws("elsewhere") / ".ow" / "config.toml").write_text(
+        (lab.ws("elsewhere") / ".ow" / "config.toml").read_text() + '\n[odoo]\ndb_name = "one"\n'
+    )
+    _install_fake_venv_python(venvs_dir() / "py3.12-18.0", lab.root / "runs.jsonl")
+
+    alone = lab.ow("run", cwd=first)
+    assert alone.exit_code == 0, alone.stderr + alone.stdout
+    assert "also used by" not in alone.stderr
+
+    assert lab.ow("config", "set", "odoo.db_name", "one", cwd=second).exit_code == 0
+    shared = lab.ow("run", cwd=second)
+
+    assert shared.exit_code == 0, shared.stderr + shared.stdout
+    assert f"warning: odoo: database 'one' on localhost:5432 is also used by {first}" in shared.stderr
+    assert "`ow config set odoo.db_name two`" in shared.stderr
+    assert str(lab.ws("elsewhere")) not in shared.stderr
+
+
+def _install_slow_python(venv_dir: Path, marker: Path) -> None:
+    """A fake venv python that takes 0.6 s, then writes `marker`: it is done when ow returns only if ow waited."""
+    py = venv_dir / "bin" / "python"
+    py.parent.mkdir(parents=True, exist_ok=True)
+    py.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, time\n"
+        "time.sleep(0.6)\n"
+        f"pathlib.Path({str(marker)!r}).write_text('done')\n",
+        encoding="utf-8",
+    )
+    make_executable(py)
+
+
+def test_run_foreground_option_keeps_the_stack_attached_until_it_exits(lab):
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    ws = init_workspace(lab, "community", name="fg-ws")
+    marker = lab.root / "done"
+    _install_slow_python(venvs_dir() / "py3.12-18.0", marker)
+
+    res = lab.ow("run", "-fg", cwd=ws)
+
+    assert res.exit_code == 0, res.stderr + res.stdout
+    assert marker.read_text() == "done"
+    assert "logs:" not in res.stdout
+    assert not (ws / ".ow" / "run" / "fg-ws.json").exists()
+
+
+def test_run_foreground_long_option_is_the_same_as_fg(lab):
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    ws = init_workspace(lab, "community", name="fg-long")
+    marker = lab.root / "done"
+    _install_slow_python(venvs_dir() / "py3.12-18.0", marker)
+
+    assert lab.ow("run", "--foreground", cwd=ws).exit_code == 0
+    assert marker.read_text() == "done"
+
+
+def test_run_stays_attached_for_odoo_subcommands_and_stop_after_init_without_the_flag(lab):
+    add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
+    ws = init_workspace(lab, "community", name="one-shot")
+    marker = lab.root / "done"
+    _install_slow_python(venvs_dir() / "py3.12-18.0", marker)
+
+    for args in (("shell",), ("db", "init"), ("--stop-after-init",), ("-i", "sale", "--stop-after-init")):
+        marker.unlink(missing_ok=True)
+        res = lab.ow("run", "--", *args, cwd=ws)
+        assert res.exit_code == 0, (args, res.stderr + res.stdout)
+        assert marker.read_text() == "done", args
+
+

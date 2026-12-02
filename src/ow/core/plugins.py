@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
-import importlib.util
 import re
-import sys
 import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -22,9 +19,8 @@ if TYPE_CHECKING:
     from ow.core.stacks import MultiWorkspace
     from ow.core.workspace import Workspace
 
-# Public contract version for external / in-repo plugins (`OW_API_VERSION`).
-PLUGIN_API_VERSION = 1
-SUPPORTED_API_RANGE: tuple[int, int] = (1, 1)
+# Plugin names ow keeps for itself: `python.` and `run.` are the namespaces of the settings ow declares.
+_RESERVED_NAMES = frozenset({"python", "run"})
 
 # Hook markers for the "ow" project
 hookspec = pluggy.HookspecMarker("ow")
@@ -43,6 +39,9 @@ class Setting:
     # its default and equals another indexed workspace's, `ow init`/`ow add` write `<value>-N`
     # into its config. Only meaningful for `str` settings.
     unique: bool = False
+    # Marks a setting that no longer exists: reading `key` from a config is an error naming
+    # `renamed_to`. Such a setting has no value, is never listed, and cannot be set.
+    renamed_to: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -87,6 +86,8 @@ class ResolvedRepo:
     commit: str | None = None  # optional exact SHA for detached checkout (e.g. Runbot base_match)
     explicit: bool = True  # False for auto-discovered companions/sisters that explicit targets override
     pr: str | None = None  # opaque PR identity, recorded in `branch.<b>.ow-pr` and compared as-is
+    head_remote: str | None = None  # remote holding the PR head branch: "origin" or the fork owner's login
+    head_url: str | None = None  # clone URL for `head_remote`, added to the bare when that remote is missing
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -113,7 +114,10 @@ class RunCommand:
     argv: tuple[str, ...]
     cwd: Path
     env: Mapping[str, str] = field(default_factory=dict)
-    self_detaching: bool = False  # True when the command itself starts background services and exits
+    # True when the command itself starts background services and exits (see `ow_runner`)
+    self_detaching: bool = False
+    # a one-shot or interactive command: `ow run` keeps it attached even without `--foreground`
+    foreground: bool = False
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -124,14 +128,6 @@ class StatusInfo:
     scope: Literal["workspace", "repo", "external", "service"]
     subject: str  # what the line is about: a repo, PR, service or workspace name
     summary: str
-
-
-@dataclass(frozen=True, kw_only=True)
-class PruneCandidate:
-    """A workspace a plugin recommends pruning (e.g. its PR was merged/closed)."""
-
-    workspace: Path
-    reason: str
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -161,10 +157,9 @@ class CoreSpec:
     def ow_settings(self) -> list[Setting]:
         """Return this plugin's settings; every key must start with `<plugin name>.`.
 
-        An off-prefix or duplicate key is dropped with a warning (the plugin still loads),
-        so a plugin can never shadow another plugin's setting. A raise aborts the command
-        for a built-in plugin; for an in-repo plugin it is collected: that plugin alone is
-        skipped with a warning and the others still load.
+        An off-prefix or duplicate key is a bug in the built-in plugin and aborts the command
+        as a `PluginError`, so a plugin can never shadow another plugin's setting. A raise
+        aborts the command.
         """
 
     @hookspec
@@ -214,9 +209,25 @@ class CoreSpec:
 
     @hookspec
     def ow_runner(
-        self, ws: Workspace, args: tuple[str, ...], detach: bool, answers: Answers
+        self,
+        ws: Workspace | None,
+        multi: MultiWorkspace | None,
+        args: tuple[str, ...],
+        answers: Answers,
     ) -> RunCommand | None:
-        """Return the command to run this workspace via `ow run`, or None. Propagates."""
+        """Return the command `ow run` executes, or None. Propagates.
+
+        Called with `ws` the workspace and `multi=None` for a mono-stack workspace. At a
+        multi-stack root it is called first with `ws=None, multi=<root>`: an answer there is the
+        command for the whole multi-stack workspace (`answers` is then bound to its first
+        stack). With no such answer it is called once per stack with `ws=<stack>, multi=<root>`.
+
+        ow decides how the command runs. By default it starts it in the background. A command
+        with `self_detaching=True` "starts the services, then returns": ow runs it and leaves
+        them running; under `ow run -fg` it then follows the files `ow_logs` returns and calls
+        `ow_stop` when interrupted. A command with `foreground=True` (one-shot or interactive)
+        always runs on the terminal.
+        """
 
     @hookspec
     def ow_running(self, ws: Workspace) -> list[str] | None:
@@ -226,8 +237,12 @@ class CoreSpec:
         """
 
     @hookspec
-    def ow_stop(self, ws: Workspace) -> RunCommand | list[str] | None:
-        """Stop background processes managed by this plugin for `ws` (`ow stop`). Propagates."""
+    def ow_stop(self, ws: Workspace | None, multi: MultiWorkspace | None) -> RunCommand | list[str] | None:
+        """Stop what this plugin runs for `ws` (`ow stop`, and `ow run`'s exit for a self-detaching runner). Propagates.
+
+        Same `ws`/`multi` convention as `ow_runner`: `ws=None, multi=<root>` first for the whole
+        multi-stack workspace, else once per stack.
+        """
 
     @hookspec
     def ow_stop_services(self, ws: Workspace | None) -> list[str] | None:
@@ -237,15 +252,19 @@ class CoreSpec:
         """
 
     @hookspec
-    def ow_logs(self, ws: Workspace) -> list[tuple[str, Path]] | None:
-        """Return the `(label, log_path)` files `ow logs` shows or follows for `ws`. Propagates."""
+    def ow_logs(self, ws: Workspace | None, multi: MultiWorkspace | None) -> list[tuple[str, Path]] | None:
+        """Return the `(label, log_path)` files `ow logs` shows or follows. Propagates.
+
+        Same `ws`/`multi` convention as `ow_runner`; an empty list means "nothing from this plugin".
+        """
 
     @hookspec
     def ow_before_run(
         self, ws: Workspace, workspaces: Sequence[Workspace]
-    ) -> list[str] | None:
-        """Prepare shared local services before `ow run` starts workspaces; return info lines.
+    ) -> list[str | Diagnostic] | None:
+        """Prepare shared local services before `ow run` starts `workspaces`; return info lines.
 
+        A `Diagnostic` in the list is shown as a warning (level `warning`) or an info line.
         Collected: a failure warns without blocking the run.
         """
 
@@ -281,17 +300,6 @@ class CoreSpec:
         """
 
     @hookspec
-    def ow_prune_candidates(
-        self,
-        workspaces: Sequence[Workspace],
-        offline: bool,
-    ) -> list[PruneCandidate]:
-        """Return workspaces recommended for pruning (e.g. merged/closed PRs).
-
-        Collected: a raise becomes a warning and the plugin recommends nothing.
-        """
-
-    @hookspec
     def ow_multi_workspace_files(
         self,
         multi: MultiWorkspace,
@@ -304,32 +312,11 @@ class CoreSpec:
         """
 
     @hookspec
-    def ow_multi_runner(
-        self,
-        multi: MultiWorkspace,
-        args: tuple[str, ...],
-        detach: bool,
-    ) -> RunCommand | None:
-        """Return a single workspace-wide command for `ow run` at a multi-stack root, or None. Propagates."""
-
-    @hookspec
-    def ow_multi_stop(
-        self,
-        multi: MultiWorkspace,
-    ) -> RunCommand | list[str] | None:
-        """Stop a multi-stack workspace managed by this plugin (`ow stop`), or None. Propagates."""
-
-    @hookspec
-    def ow_multi_logs(self, multi: MultiWorkspace) -> list[tuple[str, Path]] | None:
-        """Return the `(label, log_path)` files `ow logs` shows or follows for a multi-stack workspace. Propagates."""
-
-    @hookspec
     def ow_stack_values(
         self,
         ws: Workspace | None,
         ws_values: Mapping[str, object],
         siblings: Sequence[Workspace],
-        pending: Sequence[Mapping[str, object]],
         global_settings: Mapping[str, object],
         repo_paths: Sequence[Path] | None,
         repo_names: Sequence[str] | None,
@@ -338,13 +325,8 @@ class CoreSpec:
 
         `ws` is the existing workspace being promoted to a stack (None for a new stack),
         `ws_values` the stack's own explicit settings (which must not be overridden),
-        `siblings` the stacks already on disk next to it, and `pending` the settings of stacks
-        planned earlier in the same command, which may not exist on disk yet.
+        `siblings` the stacks already on disk next to it.
         """
-
-    @hookspec
-    def ow_stack_name(self, ws: Workspace) -> str | None:
-        """Suggest a stack directory name for `ws` during promotion to multi-stack. Propagates."""
 
     @hookspec
     def ow_stack_info(self, ws: Workspace) -> StackInfo | None:
@@ -355,154 +337,20 @@ class CoreSpec:
         """Return True if `branch` on `repo` is an upstream base series (checked out detached). Propagates."""
 
     @hookspec
+    def ow_infer_base(self, repo: str, branch: str) -> str | None:
+        """Infer the base (e.g. `origin/17.0`) of a branch created outside ow, from its name. First answer wins. Propagates."""
+
+    @hookspec
     def ow_sandbox_mounts(self, ws: Workspace, answers: Answers) -> SandboxMounts | None:
         """Return extra sandbox mounts and environment variables needed for `ws`, or None. Propagates."""
-
-
-def _get_builtins() -> tuple[tuple[str, types.ModuleType], ...]:
-    """Get all built-in plugin modules in order."""
-    from ow.plugins import (
-        github,
-        local,
-        mailsink,
-        mise,
-        odoo,
-        postgres,
-        runbot,
-        sandbox,
-        vscode,
-        zed,
-    )
-
-    # Order matters: `Plugins.pipe` threads values in this order (odoo expands companion
-    # repos before runbot pins them).
-    return (
-        ("mise", mise),
-        ("odoo", odoo),
-        ("postgres", postgres),
-        ("mailsink", mailsink),
-        ("github", github),
-        ("runbot", runbot),
-        ("vscode", vscode),
-        ("zed", zed),
-        ("local", local),
-        ("sandbox", sandbox),
-    )
 
 
 class Plugins:
     """Manages plugin registry and hooks."""
 
-    def __init__(
-        self,
-        pm: pluggy.PluginManager,
-        names: tuple[str, ...],
-        *,
-        builtins: tuple[tuple[str, types.ModuleType], ...],
-        external_plugins: tuple[tuple[str, Path], ...] = (),
-    ) -> None:
+    def __init__(self, pm: pluggy.PluginManager, names: tuple[str, ...]) -> None:
         self.pm = pm
         self.names = names
-        self._builtins = builtins
-        self.external_plugins = external_plugins
-
-    def with_repo_plugins(
-        self,
-        repo_dirs: Sequence[tuple[str, Path] | Path],
-    ) -> tuple[Plugins, tuple[str, ...]]:
-        """Return `(plugins_with_in_repo_plugins, warnings)` for `repo_dirs`.
-
-        Discovers `[tool.ow] plugin` (in `pyproject.toml`) or `ow_plugin.py` in each repo dir.
-        Untrusted files are skipped with a warning pointing to `ow trust`. Trusted files must
-        declare an integer `OW_API_VERSION` within `SUPPORTED_API_RANGE`.
-        """
-        from ow.core import git, trust
-
-        discovered = trust.discover_repo_plugins(repo_dirs)
-        if not discovered:
-            return self, ()
-
-        warnings: list[str] = []
-        extra_modules: list[tuple[str, types.ModuleType, Path]] = []
-        seen_names = {name for name, _mod in self._builtins}
-
-        for item in discovered:
-            shown = git.display_path(item.path)
-            if not trust.is_trusted(item.path):
-                warnings.append(
-                    f"untrusted plugin {shown}; run `ow trust` to enable it"
-                )
-                continue
-
-            digest = hashlib.sha256(str(item.path).encode("utf-8")).hexdigest()[:12]
-            mod_name = f"ow_repo_plugin_{item.repo_name}_{digest}"
-            try:
-                spec = importlib.util.spec_from_file_location(mod_name, item.path)
-                if spec is None or spec.loader is None:
-                    warnings.append(f"skipping plugin {shown}: cannot load module spec")
-                    continue
-                module = importlib.util.module_from_spec(spec)
-                # Never litter the plugin's repo with `__pycache__`: the repo is the user's checkout.
-                previous = sys.dont_write_bytecode
-                sys.dont_write_bytecode = True
-                try:
-                    spec.loader.exec_module(module)
-                finally:
-                    sys.dont_write_bytecode = previous
-            except Exception as exc:
-                warnings.append(f"skipping plugin {shown}: failed to import ({exc})")
-                continue
-
-            api_ver = getattr(module, "OW_API_VERSION", None)
-            if (
-                not isinstance(api_ver, int)
-                or isinstance(api_ver, bool)
-                or not (SUPPORTED_API_RANGE[0] <= api_ver <= SUPPORTED_API_RANGE[1])
-            ):
-                min_v, max_v = SUPPORTED_API_RANGE
-                supported = f"v{min_v}" if min_v == max_v else f"v{min_v}-v{max_v}"
-                warnings.append(
-                    f"skipping plugin {shown}: incompatible OW_API_VERSION={api_ver!r} "
-                    f"(ow supports {supported})"
-                )
-                continue
-
-            raw_name = getattr(module, "PLUGIN_NAME", None) or item.repo_name
-            plugin_name = str(raw_name).strip()
-            if not _valid_plugin_name(plugin_name) or plugin_name in seen_names:
-                warnings.append(
-                    f"skipping plugin {shown}: plugin name {plugin_name!r} is invalid or already registered"
-                )
-                continue
-            seen_names.add(plugin_name)
-            extra_modules.append((plugin_name, module, item.path))
-
-        if not extra_modules:
-            return self, tuple(warnings)
-
-        base_builtins = self._builtins
-        # A plugin whose registration or `ow_settings` fails is dropped alone; the others still load.
-        while extra_modules:
-            combined = tuple(base_builtins) + tuple((name, mod) for name, mod, _p in extra_modules)
-            try:
-                loaded = load_plugins(combined)
-                enriched = Plugins(
-                    loaded.pm,
-                    loaded.names,
-                    builtins=base_builtins,
-                    external_plugins=tuple((name, p) for name, _m, p in extra_modules),
-                )
-                _settings, setting_warnings = enriched._collect_settings()
-            except PluginError as exc:
-                remaining = [item for item in extra_modules if item[0] != exc.plugin]
-                warnings.append(f"skipping in-repo plugin ({exc})")
-                if len(remaining) == len(extra_modules):
-                    return self, tuple(warnings)
-                extra_modules = remaining
-                continue
-            warnings.extend(setting_warnings)
-            return enriched, tuple(warnings)
-        return self, tuple(warnings)
 
     def _global_enabled_flags(self) -> Mapping[str, object]:
         """Read `<name>.enabled` overrides from global config."""
@@ -525,17 +373,14 @@ class Plugins:
         """Return all settings from all plugins, in order.
 
         Includes a synthesized `<name>.enabled` (bool, default True) for each plugin. A setting
-        whose key is not prefixed `<plugin name>.`, or whose key an earlier plugin already
-        declared, is dropped: a plugin can never shadow another plugin's setting.
-        `with_repo_plugins` reports the dropped settings of in-repo plugins as warnings.
+        whose key is not prefixed `<plugin name>.`, or that an earlier plugin already
+        declared, is a bug in that built-in plugin and raises a `PluginError`.
         """
-        return self._collect_settings()[0]
+        from ow.core.launch import SETTINGS as RUN_SETTINGS
+        from ow.specs.python_env import SETTINGS as PYTHON_SETTINGS
 
-    def _collect_settings(self) -> tuple[tuple[Setting, ...], tuple[str, ...]]:
-        """Return `(settings, warnings)`: the settings `settings()` lists and why others were dropped."""
-        result: list[Setting] = []
-        warnings: list[str] = []
-        seen: set[str] = set()
+        result: list[Setting] = [*PYTHON_SETTINGS, *RUN_SETTINGS]
+        seen: set[str] = {setting.key for setting in result}
         impls = self.pm.hook.ow_settings.get_hookimpls()
         impl_to_name = {impl.plugin: self.pm.get_name(impl.plugin) for impl in impls}
 
@@ -559,21 +404,25 @@ class Plugins:
                     raise
                 except Exception as e:
                     raise PluginError(name, "ow_settings", e) from e
+                if plugin_settings is not None and not isinstance(plugin_settings, (list, tuple)):
+                    raise PluginError(
+                        name, "ow_settings", f"expected a list of Setting, got {type(plugin_settings).__name__}"
+                    )
                 for setting in plugin_settings or ():
+                    if not isinstance(setting, Setting):
+                        raise PluginError(
+                            name, "ow_settings", f"expected a list of Setting, got {type(setting).__name__}"
+                        )
                     if not setting.key.startswith(prefix) or len(setting.key) == len(prefix):
-                        warnings.append(
-                            f"plugin {name}: ignoring setting {setting.key!r} "
-                            f"(keys must start with {prefix!r})"
+                        raise PluginError(
+                            name, "ow_settings", f"setting {setting.key!r} must start with {prefix!r}"
                         )
-                    elif setting.key in seen:
-                        warnings.append(
-                            f"plugin {name}: ignoring setting {setting.key!r} (already declared)"
-                        )
-                    else:
-                        seen.add(setting.key)
-                        result.append(setting)
+                    if setting.key in seen:
+                        raise PluginError(name, "ow_settings", f"setting {setting.key!r} is already declared")
+                    seen.add(setting.key)
+                    result.append(setting)
 
-        return tuple(result), tuple(warnings)
+        return tuple(result)
 
     def diagnostics(
         self, ws: Workspace, multi: MultiWorkspace | None = None
@@ -634,7 +483,10 @@ class Plugins:
         kwargs: Mapping[str, Any],
         *,
         extra: Mapping[str, Any] | None = None,
+        scope: Workspace | None = None,
     ) -> dict[str, Any]:
+        """The keyword arguments `impl` declares; `answers` is bound to `scope`, else to `ws`."""
+        answers_for = scope if scope is not None else ws
         impl_kwargs: dict[str, Any] = {}
         for arg in (*impl.argnames, *impl.kwargnames):
             if extra and arg in extra:
@@ -643,8 +495,8 @@ class Plugins:
                 impl_kwargs[arg] = kwargs[arg]
             elif arg == "ws":
                 impl_kwargs[arg] = ws
-            elif arg == "answers" and ws is not None:
-                impl_kwargs[arg] = Answers(self, ws)
+            elif arg == "answers" and answers_for is not None:
+                impl_kwargs[arg] = Answers(self, answers_for)
         return impl_kwargs
 
     @staticmethod
@@ -694,11 +546,17 @@ class Plugins:
         return tuple(name for name, _impl in self._enabled_impls(hook, ws))
 
     def first_with_name(
-        self, hook: str, ws: Workspace | None = None, **kwargs: Any
+        self, hook: str, ws: Workspace | None = None, *, scope: Workspace | None = None, **kwargs: Any
     ) -> tuple[str, object] | None:
-        """Return `(plugin_name, answer)` for the first non-None answer of `hook`, else None."""
-        for name, impl in self._enabled_impls(hook, ws):
-            ret = self._invoke(name, impl, hook, self._bind_kwargs(impl, ws, kwargs))
+        """Return `(plugin_name, answer)` for the first non-None answer of `hook`, else None.
+
+        The hook receives `ws`. `scope` is the workspace whose settings decide which plugins are
+        enabled and that `answers` is bound to, when that is not `ws` itself (a hook called
+        with `ws=None` for a multi-stack root: its first stack).
+        """
+        context = scope if scope is not None else ws
+        for name, impl in self._enabled_impls(hook, context):
+            ret = self._invoke(name, impl, hook, self._bind_kwargs(impl, ws, kwargs, scope=context))
             if ret is not None:
                 return name, ret
         return None
@@ -754,8 +612,12 @@ class Answers:
         self._plugins = plugins
         self._ws = ws
 
-    def __call__(self, hook_name: str) -> list:
-        return [result for _name, result in self._plugins.call(hook_name, ws=self._ws)]
+    def __call__(self, hook_name: str, **kwargs: Any) -> list:
+        return [result for _name, result in self._plugins.call(hook_name, ws=self._ws, **kwargs)]
+
+    def implementers(self, hook_name: str) -> tuple[str, ...]:
+        """Names of the plugins enabled for this workspace that implement `hook_name`."""
+        return self._plugins.implementers(hook_name, self._ws)
 
     def for_workspace(self, ws: Workspace) -> Answers:
         """Return the same callable bound to `ws`."""
@@ -775,12 +637,13 @@ def load_plugins(builtins: tuple[tuple[str, types.ModuleType], ...] | None = Non
 
     Raises PluginError when a plugin's hook implementations are invalid.
     """
+    from ow.plugins import builtin_plugins
     from ow.specs.editors import EditorsSpec
     from ow.specs.python_env import PythonEnvSpec
     from ow.specs.services import ServicesSpec
 
     if builtins is None:
-        builtins = _get_builtins()
+        builtins = builtin_plugins()
 
     pm = pluggy.PluginManager("ow")
     for spec in (CoreSpec, PythonEnvSpec, EditorsSpec, ServicesSpec):
@@ -788,8 +651,8 @@ def load_plugins(builtins: tuple[tuple[str, types.ModuleType], ...] | None = Non
 
     names = []
     for name, _module in builtins:
-        if not _valid_plugin_name(name):
-            raise PluginError(name, "register", "plugin name must match [A-Za-z0-9_-]+")
+        if not _valid_plugin_name(name) or name in _RESERVED_NAMES:
+            raise PluginError(name, "register", "plugin name must match [A-Za-z0-9_-]+ and not be reserved by ow")
     for name, module in builtins:
         names.append(name)
         try:
@@ -803,4 +666,4 @@ def load_plugins(builtins: tuple[tuple[str, types.ModuleType], ...] | None = Non
     except pluggy.PluginValidationError as e:
         raise PluginError(pm.get_name(e.plugin), "check_pending", str(e)) from e
 
-    return Plugins(pm, tuple(names), builtins=builtins)
+    return Plugins(pm, tuple(names))

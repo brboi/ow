@@ -7,7 +7,7 @@ import tomllib
 
 from ow.core.paths import venvs_dir
 from ow.core.refresh import read_lock
-from tests.conftest import add_repo
+from tests.conftest import add_repo, init_stacks
 
 
 def test_multi_stack_port_allocation_code_workspace_and_cleanup(lab):
@@ -16,9 +16,8 @@ def test_multi_stack_port_allocation_code_workspace_and_cleanup(lab):
     ws_dir = lab.home / "voip-review"
     ws_dir.mkdir(parents=True)
 
-    r1 = lab.ow("init", "stack-one=@18.0", cwd=ws_dir)
-    assert r1.exit_code == 0, r1.stderr + r1.stdout
-    r2 = lab.ow("add", "stack-two=@18.0", cwd=ws_dir)
+    init_stacks(lab, ws_dir, {"stack-one": ["@18.0"]})
+    r2 = lab.ow("add", "-s", "stack-two", "@18.0", cwd=ws_dir)
     assert r2.exit_code == 0, r2.stderr + r2.stdout
 
     s1 = ws_dir / "stack-one"
@@ -84,7 +83,7 @@ def test_multi_stack_code_workspace_respects_user_edits(lab):
     ws_dir = lab.home / "custom-ws"
     ws_dir.mkdir(parents=True)
 
-    assert lab.ow("init", "a=community@18.0", cwd=ws_dir).exit_code == 0
+    init_stacks(lab, ws_dir, {"a": ["community@18.0"]})
     code_ws = ws_dir / "custom-ws.code-workspace"
     assert code_ws.is_file()
 
@@ -92,7 +91,7 @@ def test_multi_stack_code_workspace_respects_user_edits(lab):
     code_ws.write_text('{"folders": [], "custom": true}\n')
 
     # Adding a second stack must NOT overwrite user-edited file
-    assert lab.ow("add", "b=community@18.0", cwd=ws_dir).exit_code == 0
+    assert lab.ow("add", "-s", "b", "community@18.0", cwd=ws_dir).exit_code == 0
     assert '"custom": true' in code_ws.read_text()
 
     # Removing the whole multi-stack workspace must also preserve the user-edited file
@@ -106,7 +105,7 @@ def test_multi_stack_refresh_never_deletes_a_file_no_plugin_produces_any_more(la
     ws_dir = lab.home / "dropped-ws"
     ws_dir.mkdir(parents=True)
 
-    assert lab.ow("init", "a=community@18.0", cwd=ws_dir).exit_code == 0
+    init_stacks(lab, ws_dir, {"a": ["community@18.0"]})
     code_ws = ws_dir / "dropped-ws.code-workspace"
     assert "dropped-ws.code-workspace" in read_lock(ws_dir)
     assert "a/odoorc" in read_lock(ws_dir)
@@ -122,31 +121,32 @@ def test_multi_stack_refresh_never_deletes_a_file_no_plugin_produces_any_more(la
 GLOBAL_PORTS = {"odoo.http_port": 8069, "odoo.gevent_port": 8072}
 
 
-def test_stack_values_avoid_siblings_and_pending_stacks_without_mutating_inputs():
+def test_stack_values_avoid_siblings_without_mutating_inputs():
     from types import SimpleNamespace
 
     from ow.plugins import odoo
 
-    sibling = SimpleNamespace(settings={"odoo.http_port": 8069, "odoo.gevent_port": 8072})
-    pending = ({"odoo.http_port": 8070, "odoo.gevent_port": 8073},)
+    siblings = [
+        SimpleNamespace(settings={"odoo.http_port": 8069, "odoo.gevent_port": 8072}),
+        SimpleNamespace(settings={"odoo.http_port": 8070, "odoo.gevent_port": 8073}),
+    ]
     ws_values: dict[str, object] = {}
 
-    got = odoo.ow_stack_values(None, ws_values, [sibling], pending, GLOBAL_PORTS)
+    got = odoo.ow_stack_values(None, ws_values, siblings, GLOBAL_PORTS)
 
     assert got == {"odoo.http_port": 8071, "odoo.gevent_port": 8074}
     assert ws_values == {}
-    assert pending == ({"odoo.http_port": 8070, "odoo.gevent_port": 8073},)
 
 
 def test_stack_values_keep_explicit_ports_and_honour_global_base_port():
     from ow.plugins import odoo
 
     got = odoo.ow_stack_values(
-        None, {"odoo.http_port": 9000}, [], (), {"odoo.gevent_port": 9100}
+        None, {"odoo.http_port": 9000}, [], {"odoo.gevent_port": 9100}
     )
 
     assert got == {"odoo.gevent_port": 9100}
-    assert odoo.ow_stack_values(None, {"odoo.enabled": False}, [], (), {}) is None
+    assert odoo.ow_stack_values(None, {"odoo.enabled": False}, [], {}) is None
 
 
 def test_stack_values_pin_db_name_and_current_ports_when_promoting():
@@ -159,12 +159,12 @@ def test_stack_values_pin_db_name_and_current_ports_when_promoting():
         settings={"odoo.db_name": "voip_db", "odoo.http_port": 8071, "odoo.gevent_port": 8074},
     )
 
-    assert odoo.ow_stack_values(ws, {}, [], (), GLOBAL_PORTS) == {
+    assert odoo.ow_stack_values(ws, {}, [], GLOBAL_PORTS) == {
         "odoo.db_name": "voip_db",
         "odoo.http_port": 8071,
         "odoo.gevent_port": 8074,
     }
-    assert odoo.ow_stack_values(ws, {"odoo.db_name": "mine"}, [], (), GLOBAL_PORTS) == {
+    assert odoo.ow_stack_values(ws, {"odoo.db_name": "mine"}, [], GLOBAL_PORTS) == {
         "odoo.http_port": 8071,
         "odoo.gevent_port": 8074,
     }
@@ -178,7 +178,7 @@ def test_rm_multi_stack_prompts_once_for_entire_workspace(lab, monkeypatch):
     ws_dir = lab.home / "one-prompt"
     ws_dir.mkdir(parents=True)
 
-    assert lab.ow("init", "ws-a=community@18.0", "ws-b=community@18.0", cwd=ws_dir).exit_code == 0
+    init_stacks(lab, ws_dir, {"ws-a": ["community@18.0"], "ws-b": ["community@18.0"]})
 
     # Declining once aborts the whole removal without deleting any stack
     declined = lab.ow("rm", "one-prompt", input="n\n")
@@ -197,7 +197,7 @@ def test_files_command_inspects_multi_stack_root(lab):
     add_repo(lab, "community", {"18.0": lab.odoo_files(series="18.0")})
     ws_dir = lab.home / "files-multi"
     ws_dir.mkdir(parents=True)
-    assert lab.ow("init", "stack-a=community@18.0", "stack-b=community@18.0", cwd=ws_dir).exit_code == 0
+    init_stacks(lab, ws_dir, {"stack-a": ["community@18.0"], "stack-b": ["community@18.0"]})
 
     ls_res = lab.ow("files", cwd=ws_dir)
     assert ls_res.exit_code == 0, ls_res.stderr

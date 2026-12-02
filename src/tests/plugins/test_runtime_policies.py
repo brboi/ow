@@ -1,20 +1,19 @@
-"""Policies of the shared command helpers: stack removal, combined plugin sets, running and reset hooks."""
+"""Policies of the shared command helpers: stack removal, running and reset hooks."""
 
 from __future__ import annotations
 
-import subprocess
 import tomllib
 import types
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from ow import term
 from ow.commands import _runtime
+from ow.commands._shared import prepare_services, print_service_lines
 from ow.commands.run import _confirm_reset
-from ow.core import stacks, trust
-from ow.core.plugins import Answers, GeneratedFile, hookimpl, load_plugins
+from ow.core import stacks
+from ow.core.plugins import Answers, Diagnostic, GeneratedFile, hookimpl, load_plugins
 from ow.core.workspace import Repo, Workspace
 from ow.errors import UsageError
 
@@ -119,28 +118,25 @@ def test_multi_workspace_files_are_not_asked_for_without_stacks(tmp_path):
     assert calls == []
 
 
-def _plugin_repo(parent: Path, name: str, plugin_name: str) -> Path:
-    repo = parent / name
-    repo.mkdir(parents=True)
-    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-    (repo / "ow_plugin.py").write_text(f"OW_API_VERSION = 1\nPLUGIN_NAME = {plugin_name!r}\n")
-    return repo
+def test_prepare_services_warns_at_once_and_returns_the_info_lines(tmp_path, capsys):
+    def ow_before_run(ws, workspaces):
+        return [
+            "postgres: localhost:5432 (pgweb: http://localhost:8081)",
+            Diagnostic(level="warning", text="careful"),
+            Diagnostic(level="info", text="note"),
+        ]
 
+    plugins = load_plugins((("svc", _module("svc", ow_before_run=ow_before_run)),))
 
-def test_combined_plugins_warns_about_a_plugin_another_target_already_brought(tmp_path, capsys):
-    one = _plugin_repo(tmp_path / "src", "one", "voipdemo")
-    two = _plugin_repo(tmp_path / "src", "two", "voipdemo")
-    trust.trust_path(tmp_path / "src")
-    base = load_plugins()
+    lines = prepare_services([_ws(tmp_path)], plugins)
 
-    def target(repo: Path, name: str) -> _runtime.Target:
-        ws = _ws(tmp_path / name, name, (Repo(name=repo.name, path=repo, branch=None, base=None),))
-        plugins, warnings = base.with_repo_plugins([(repo.name, repo)])
-        assert warnings == ()
-        return _runtime.Target(plugins, (SimpleNamespace(workspace=ws, warnings=()),))
+    assert lines == ["postgres: localhost:5432 (pgweb: http://localhost:8081)", "note"]
+    captured = capsys.readouterr()
+    assert "warning: svc: careful" in captured.err
+    assert captured.out == ""
 
-    combined = _runtime.combined_plugins(base, [target(one, "ws1"), target(two, "ws2")])
-
-    assert [path for _name, path in combined.external_plugins] == [(one / "ow_plugin.py").resolve()]
-    err = capsys.readouterr().err
-    assert "warning: skipping plugin" in err and "two" in err and "already registered" in err
+    print_service_lines(lines)
+    assert capsys.readouterr().out.splitlines() == [
+        "# postgres: localhost:5432 (pgweb: http://localhost:8081)",
+        "# note",
+    ]

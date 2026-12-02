@@ -187,30 +187,30 @@ def test_plugins_first_returns_first_answer_and_stops():
             return []
 
         @hookimpl
-        def ow_stack_name(ws, _name=name, _answer=answer):
+        def ow_stack_info(ws, _name=name, _answer=answer):
             calls.append(_name)
             return _answer
 
         module.ow_settings = ow_settings
-        module.ow_stack_name = ow_stack_name
+        module.ow_stack_info = ow_stack_info
         modules.append((name, module))
 
     plugins = load_plugins(builtins=tuple(modules))
     fake_ws = FakeWorkspace(root=Path("/tmp"), settings={})
 
-    assert plugins.first("ow_stack_name", ws=fake_ws) == "from b"
+    assert plugins.first("ow_stack_info", ws=fake_ws) == "from b"
     assert calls == ["a", "b"]
 
     disabled_ws = FakeWorkspace(root=Path("/tmp"), settings={"b.enabled": False})
     calls.clear()
-    assert plugins.first("ow_stack_name", ws=disabled_ws) == "from c"
+    assert plugins.first("ow_stack_info", ws=disabled_ws) == "from c"
     assert calls == ["a", "c"]
 
     assert plugins.first("nonexistent_hook") is None
 
 
 def test_plugins_settings_lists_every_plugin_in_order():
-    """settings() lists each plugin's enabled flag before its own settings, in plugin order."""
+    """settings() lists ow's own `python.` and `run.` settings, then each plugin's enabled flag before its own settings, in plugin order."""
     plugin_a = types.ModuleType("plugin_a")
     plugin_b = types.ModuleType("plugin_b")
 
@@ -230,7 +230,18 @@ def test_plugins_settings_lists_every_plugin_in_order():
 
     plugins = load_plugins(builtins=(("a", plugin_a), ("b", plugin_b)))
 
-    assert [s.key for s in plugins.settings()] == ["a.enabled", "b.enabled", "b.setting"]
+    assert [s.key for s in plugins.settings()] == [
+        "python.version",
+        "python.shared_venv",
+        "run.command",
+        "run.args",
+        "run.stop_timeout",
+        "run.status",
+        "run.enabled",
+        "a.enabled",
+        "b.enabled",
+        "b.setting",
+    ]
 
 
 def test_plugins_call_raises_plugin_error_on_exception():
@@ -790,3 +801,162 @@ def test_answers_for_workspace_rebinds_the_callable_to_another_workspace():
 
     assert answers("python_environment")[0].env == {"WS": "/here"}
     assert answers.for_workspace(there)("python_environment")[0].env == {"WS": "/there"}
+
+
+def _module_with_settings(name: str, *settings: Setting) -> types.ModuleType:
+    module = types.ModuleType(name)
+
+    @hookimpl
+    def ow_settings():
+        return list(settings)
+
+    module.ow_settings = ow_settings
+    return module
+
+
+def test_a_builtin_plugin_whose_ow_settings_returns_a_non_setting_is_a_plugin_error():
+    module = types.ModuleType("bad")
+
+    @hookimpl
+    def ow_settings():
+        return ["bad.key"]
+
+    module.ow_settings = ow_settings
+
+    with pytest.raises(PluginError, match="plugin bad failed in ow_settings: expected a list of Setting"):
+        load_plugins((("bad", module),)).settings()
+
+
+def test_a_builtin_plugin_cannot_declare_a_setting_outside_its_prefix_or_shadow_another():
+    off_prefix = _module_with_settings("sneaky", Setting(key="odoo.http_port", type=int, default=1, help=""))
+    shadowing = _module_with_settings("dup", Setting(key="python.version", type=str, default="x", help=""))
+
+    with pytest.raises(PluginError, match="must start with 'sneaky.'"):
+        load_plugins((("sneaky", off_prefix),)).settings()
+    with pytest.raises(PluginError, match="must start with 'dup.'"):
+        load_plugins((("dup", shadowing),)).settings()
+
+    twice = _module_with_settings(
+        "twice",
+        Setting(key="twice.a", type=str, default="x", help=""),
+        Setting(key="twice.a", type=str, default="y", help=""),
+    )
+    with pytest.raises(PluginError, match="'twice.a' is already declared"):
+        load_plugins((("twice", twice),)).settings()
+
+
+def test_every_builtin_plugin_declares_only_prefixed_settings():
+    plugins = load_plugins()
+    settings = plugins.settings()
+
+    assert plugins.names == (
+        "mise", "odoo", "postgres", "mailsink", "github", "runbot", "vscode", "zed", "local", "sandbox",
+    )
+    # `python.` and `run.` are ow's own namespaces; every other key belongs to the plugin named by its prefix.
+    assert [s.key for s in settings if s.key.startswith("python.")] == ["python.version", "python.shared_venv"]
+    assert [s.key for s in settings if s.key.startswith("run.")] == [
+        "run.command",
+        "run.args",
+        "run.stop_timeout",
+        "run.status",
+        "run.enabled",
+    ]
+    for setting in settings:
+        if not setting.key.startswith(("python.", "run.")):
+            assert setting.key.split(".", 1)[0] in plugins.names, setting.key
+
+
+def test_load_plugins_refuses_reserved_duplicate_and_malformed_names():
+    with pytest.raises(PluginError, match="reserved"):
+        load_plugins((("python", types.ModuleType("python")),))
+    with pytest.raises(PluginError, match="already registered"):
+        load_plugins((("a", types.ModuleType("a")), ("a", types.ModuleType("b"))))
+    with pytest.raises(PluginError, match="plugin name must match"):
+        load_plugins((("a.b", types.ModuleType("a")),))
+
+
+def test_ow_infer_base_first_answer_wins_and_none_means_no_opinion():
+    answers = {"a": None, "b": "origin/17.0", "c": "origin/18.0"}
+    modules = []
+    for name, answer in answers.items():
+        module = types.ModuleType(f"plugin_{name}")
+
+        @hookimpl
+        def ow_infer_base(repo, branch, _answer=answer):
+            return _answer
+
+        module.ow_infer_base = ow_infer_base
+        modules.append((name, module))
+
+    plugins = load_plugins(builtins=tuple(modules))
+
+    assert plugins.first("ow_infer_base", repo="community", branch="17.0-fix") == "origin/17.0"
+    assert load_plugins(builtins=tuple(modules[:1])).first("ow_infer_base", repo="x", branch="y") is None
+
+
+def test_run_command_is_attached_only_on_request():
+    from ow.core.plugins import RunCommand
+
+    assert RunCommand(argv=("x",), cwd=Path("/tmp")).foreground is False
+    assert RunCommand(argv=("x",), cwd=Path("/tmp"), foreground=True).foreground is True
+
+
+def test_plugin_api_exports_errors_facts_and_answers():
+    import ow.plugin_api as api
+    from ow.core.facts import RepoFacts
+    from ow.core.plugins import Answers
+    from ow.errors import PluginError as CorePluginError
+    from ow.errors import UsageError as CoreUsageError
+
+    assert api.UsageError is CoreUsageError
+    assert api.PluginError is CorePluginError
+    assert api.RepoFacts is RepoFacts
+    assert api.Answers is Answers
+    for name in api.__all__:
+        assert hasattr(api, name), name
+
+
+def test_plugin_api_records_are_keyword_only_and_the_venv_tuple_helper_is_not_public():
+    import dataclasses
+
+    import ow.plugin_api as api
+
+    records = [getattr(api, n) for n in api.__all__ if dataclasses.is_dataclass(getattr(api, n))]
+    assert len(records) >= 15
+    for record in records:
+        assert all(f.kw_only for f in dataclasses.fields(record)), record.__name__
+    assert "resolve_workspace_python" not in api.__all__
+
+
+def test_resolve_stack_python_takes_a_workspace_and_answers():
+    import inspect
+
+    import ow.plugin_api as api
+
+    assert list(inspect.signature(api.resolve_stack_python).parameters) == ["ws", "answers"]
+
+
+def test_an_in_repo_plugin_file_is_neither_run_nor_warned_about(lab):
+    from tests.conftest import add_repo, init_workspace
+
+    marker = lab.home / "plugin-ran"
+    plugin = (
+        "from pathlib import Path\n"
+        f"Path({str(marker)!r}).write_text('ran')\n"
+        "OW_API_VERSION = 1\nPLUGIN_NAME = 'slot'\n"
+    )
+    add_repo(
+        lab,
+        "slot",
+        {"main": {"pyproject.toml": '[tool.ow]\nplugin = "ow_plugin.py"\n', "ow_plugin.py": plugin}},
+        base="main",
+    )
+    ws = init_workspace(lab, "slot", base="main", name="slot")
+
+    status = lab.ow("status", cwd=ws)
+    unknown = lab.ow("config", "get", "slot.name", cwd=ws)
+
+    assert status.exit_code == 0, status.stderr
+    assert "plugin" not in status.stderr.lower()
+    assert unknown.exit_code != 0
+    assert not marker.exists()

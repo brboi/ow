@@ -1,162 +1,113 @@
-"""`ow prune`: machine-wide cleanup of stale worktrees, orphan branches, dead index entries, and merged-PR workspaces."""
+"""`ow prune`: drop stale metadata, never a worktree or a workspace.
+
+Three kinds of item, all recoverable or already dead: an index entry whose workspace is gone, a
+git worktree registration whose directory is gone, and a local branch checked out nowhere whose
+same-named remote-tracking ref holds its tip (`git branch <b> <remote>/<b>` brings it back).
+By default only the current workspace is surveyed: its index entry, the bare repos holding a
+worktree inside it, and those bares' branches. `--all` surveys the whole machine.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from ow import term
-from ow.commands._runtime import remove_workspace_root, running_refusals
 from ow.core import git, index, stacks
-from ow.core.facts import gather_all
 from ow.core.paths import repos_dir
-from ow.core.plan import Batch, GitStep, OwStep, RepoPlan, Step, run_batch
-from ow.core.plugins import PruneCandidate
-from ow.core.session import Session, open_session
-from ow.recipes.removal import (
-    branch_removal,
-    outside_entries,
-    repo_removal_plan,
-    workspace_refusals,
-)
-
-if TYPE_CHECKING:
-    from ow.core.plugins import Plugins
-    from ow.core.workspace import Workspace
+from ow.core.plan import OwStep
+from ow.core.workspace import resolve_target_root
+from ow.errors import OwError, UsageError
+from ow.recipes.removal import branch_removal
 
 
-def run(
-    *,
-    plugins: Plugins,
-    offline: bool = False,
-    dry_run: bool,
-    yes: bool,
-) -> int:
-    """Survey every bare, the index, and plugin prune candidates, then run the machine-wide batch.
+@dataclass(frozen=True)
+class _Item:
+    """One stale thing: its line, the git commands it comes down to, and how to drop it."""
 
-    `plugins` is the built-in set, used to open each indexed workspace; a workspace's prune
-    candidates come from the plugin set its own session carries.
-    """
-    plans: list[RepoPlan] = []
-    after: list[Step] = []
+    line: str
+    commands: tuple[str, ...] = ()
+    # None when another item's command already covers this one (one `git worktree prune` per bare).
+    run: Callable[[], None] | None = None
 
-    # 1. Plugin-recommended workspace/stack removals (e.g. merged/closed GitHub PRs)
-    live_sessions = _load_live_sessions(plugins)
-    candidates = _collect_candidates(live_sessions, offline=offline)
 
-    for candidate in candidates:
-        sess = live_sessions.get(candidate.workspace.resolve())
-        if sess is None or sess.workspace is None:
-            continue
-        ws = sess.workspace
-        facts = gather_all(sess.locations)
-        refusals = [
-            *workspace_refusals(facts, ws.root, sess.locations),
-            *running_refusals(ws, sess.plugins),
-        ]
-        if refusals:
-            reasons = "; ".join(f"{n}: {r}" for n, r in refusals)
-            term.out(f"# skip pruning {ws.name} ({candidate.reason}): {reasons}")
-            continue
+@dataclass(frozen=True)
+class _Registration:
+    """One worktree registration of a bare: where it points, its branch, and whether its directory is gone."""
 
-        term.out(f"# prune workspace {ws.name}: {candidate.reason}")
-        outside = outside_entries(ws.root, tuple(rf.path for rf in facts))
-        if outside:
-            term.out(f"# {ws.name}: {outside}")
+    path: Path
+    branch: str | None
+    dead: bool
 
-        ws_steps: list[Step] = []
-        ws_notes: list[str] = []
-        for rf in facts:
-            rp = repo_removal_plan(rf)
-            ws_steps.extend(rp.steps)
-            ws_notes.extend(rp.notes)
 
-        ws_steps.append(
-            OwStep(
-                shown=git.show(("rm", "-rf", str(ws.root))) + f"  # {candidate.reason}",
-                run=lambda ws=ws, plugins=sess.plugins: remove_workspace_root(ws, plugins),
-            )
-        )
-        plans.append(
-            RepoPlan(repo=f"workspace:{ws.name}", steps=tuple(ws_steps), notes=tuple(ws_notes))
-        )
-
-    # 2. Bare repo worktree prune + orphan pushed local branches
+def run(*, everything: bool, verbose: bool, dry_run: bool, yes: bool) -> int:
+    """List the stale items of the current workspace (or of the machine), then drop them after one confirmation."""
+    scope = None if everything else _current_scope()
+    items = [*_index_items(scope)]
     for bare in _bares():
-        plan, hints = _survey(bare)
-        for line in hints:
-            term.out(line)
-        if plan is not None:
-            plans.append(plan)
+        items.extend(_bare_items(bare, scope))
 
-    # 3. Dead index entries
-    for path in _dead_entries():
-        after.append(
-            OwStep(
-                shown=f"# drop {git.display_path(path)} from the index",
+    if not items:
+        term.out("# nothing to prune")
+        return 0
+    for item in items:
+        term.out(item.line)
+        if verbose or dry_run:
+            for command in item.commands:
+                term.out(f"  {command}")
+
+    if dry_run:
+        term.out(f"# {_count(len(items))} to prune")
+        return 0
+    if not yes:
+        if not term.interactive():
+            raise UsageError("no terminal to confirm; re-run with -y")
+        if not term.confirm(f"Prune {_count(len(items))}?"):
+            raise UsageError("aborted")
+
+    failed = 0
+    for item in items:
+        if item.run is None:
+            continue
+        try:
+            item.run()
+        except (OSError, OwError) as error:
+            term.error(f"{item.line}: {error}")
+            failed += 1
+    term.out(f"# pruned {_count(len(items) - failed)}")
+    return 1 if failed else 0
+
+
+def _count(number: int) -> str:
+    return f"{number} item" if number == 1 else f"{number} items"
+
+
+def _current_scope() -> Path:
+    """The workspace, stack or multi-stack root the command runs in."""
+    try:
+        return resolve_target_root()[0]
+    except UsageError:
+        raise UsageError(
+            "not inside an ow workspace; cd into one, or run `ow prune --all` for the whole machine"
+        ) from None
+
+
+def _index_items(scope: Path | None) -> list[_Item]:
+    items: list[_Item] = []
+    for path in index.read():
+        if scope is not None and path != scope:
+            continue
+        if (path / ".ow" / "config.toml").exists() or stacks.detect_multi_workspace(path):
+            continue
+        reason = "no longer a workspace" if path.exists() else "directory gone"
+        items.append(
+            _Item(
+                f"index: drop {git.display_path(path)} ({reason})",
                 run=lambda entry=path: index.remove(entry),
             )
         )
-
-    outcome = run_batch(
-        Batch(root=None, repos=tuple(plans), after=tuple(after)),
-        prompt=True,
-        dry_run=dry_run,
-        yes=yes,
-    )
-    return outcome.exit_code
-
-
-def _load_live_sessions(plugins: Plugins) -> dict[Path, Session]:
-    """One session per indexed workspace or stack, keyed by its root; a multi-stack root shares one plugin set."""
-    result: dict[Path, Session] = {}
-    for path in index.read():
-        if stacks.detect_multi_workspace(path):
-            try:
-                loaded = stacks.load_multi_workspace(path, plugins)
-            except Exception:
-                continue
-            for sess in loaded[1] if loaded is not None else ():
-                if sess.workspace is not None:
-                    result[sess.workspace.root.resolve()] = sess
-            continue
-        if (path / ".ow" / "config.toml").exists():
-            try:
-                sess = open_session(str(path), need_workspace=False, plugins=plugins)
-            except Exception:
-                continue
-            if sess.workspace is not None:
-                result[sess.workspace.root.resolve()] = sess
-    return result
-
-
-def _collect_candidates(
-    sessions: dict[Path, Session], *, offline: bool
-) -> list[PruneCandidate]:
-    """Ask each distinct plugin set for its workspaces' candidates; sessions sharing a set are asked once."""
-    by_set: dict[int, tuple[Plugins, list[Workspace]]] = {}
-    for sess in sessions.values():
-        if sess.workspace is not None:
-            by_set.setdefault(id(sess.plugins), (sess.plugins, []))[1].append(sess.workspace)
-
-    found: list[PruneCandidate] = []
-    seen: set[Path] = set()
-    for plugins, workspaces in by_set.values():
-        for plugin_name, answer in plugins.call(
-            "ow_prune_candidates",
-            workspaces=tuple(workspaces),
-            offline=offline,
-            errors="collect",
-        ):
-            if isinstance(answer, Exception):
-                term.warn(f"{plugin_name}: {answer}")
-                continue
-            if isinstance(answer, list):
-                for item in answer:
-                    if isinstance(item, PruneCandidate) and item.workspace not in seen:
-                        seen.add(item.workspace)
-                        found.append(item)
-    return found
+    return items
 
 
 def _bares() -> tuple[Path, ...]:
@@ -174,27 +125,82 @@ def _bares() -> tuple[Path, ...]:
     return tuple(bares)
 
 
-def _survey(bare: Path) -> tuple[RepoPlan | None, tuple[str, ...]]:
-    """What `bare` needs, plus one hint line per prunable worktree."""
-    prunable, checked_out = _worktrees(bare)
-    hints = tuple(
-        f"# {git.display_path(path)}: prunable (directory gone)"
-        for path in prunable
-    )
-    steps: list[Step] = []
-    if prunable:
-        steps.append(GitStep(("git", "-C", str(bare), "worktree", "prune")))
-    notes: list[str] = []
-    head_branch = _head_branch(bare)
+def _bare_items(bare: Path, scope: Path | None) -> list[_Item]:
+    """The dead registrations and the pushed branches of `bare`; none when `scope` has no worktree of it."""
+    registrations = _registrations(bare)
+    if scope is not None and not any(
+        reg.path.resolve().is_relative_to(scope) for reg in registrations
+    ):
+        return []
+
+    name = bare.stem
+    items: list[_Item] = []
+    prune = ("git", "-C", str(bare), "worktree", "prune")
+    for position, reg in enumerate(reg for reg in registrations if reg.dead):
+        items.append(
+            _Item(
+                f"{name}: worktree registration of {git.display_path(reg.path)} (directory gone)",
+                (git.show(prune),) if position == 0 else (),
+                (lambda: _git_ok(prune)) if position == 0 else None,
+            )
+        )
+
+    checked_out = {reg.branch for reg in registrations if reg.branch is not None}
+    head = _head_branch(bare)
+    remotes = git.remotes(bare)
+    remote_refs = _remote_refs(bare)
     for branch in _local_branches(bare):
-        if branch in checked_out or branch == head_branch:
+        if branch in checked_out or branch == head:
             continue
-        branch_steps, branch_notes = branch_removal(bare, branch)
-        steps.extend(branch_steps)
-        notes.extend(branch_notes)
-    if not steps and not notes:
-        return None, hints
-    return RepoPlan(repo=bare.stem, steps=tuple(steps), notes=tuple(notes)), hints
+        held_by = _same_name_remote_ref(bare, branch, remotes, remote_refs)
+        if held_by is None:
+            continue
+        steps, _ = branch_removal(bare, branch)
+        if not steps:
+            continue
+        step = steps[0]
+        assert isinstance(step, OwStep)
+        items.append(
+            _Item(
+                f"{name}: delete branch {branch} (on {held_by})",
+                (git.show(("git", "-C", str(bare), "branch", "-D", branch)),),
+                step.run,
+            )
+        )
+    return items
+
+
+def _git_ok(argv: tuple[str, ...]) -> None:
+    result = git.run(argv)
+    if result.returncode != 0:
+        raise git.GitFailed(argv, result.returncode, result.stderr, result.stdout)
+
+
+def _same_name_remote_ref(
+    bare: Path, branch: str, remotes: tuple[str, ...], remote_refs: frozenset[str]
+) -> str | None:
+    """`<remote>/<branch>` when that remote-tracking ref exists and contains the tip of `branch`."""
+    for remote in remotes:
+        ref = f"{remote}/{branch}"
+        if ref not in remote_refs:
+            continue
+        contained = git.run(
+            [
+                "git", "-C", str(bare), "merge-base", "--is-ancestor",
+                f"refs/heads/{branch}", f"refs/remotes/{ref}",
+            ]
+        )
+        if contained.returncode == 0:
+            return ref
+    return None
+
+
+def _remote_refs(bare: Path) -> frozenset[str]:
+    """The remote-tracking refs of `bare` as `<remote>/<branch>`."""
+    output = git.read(
+        ["git", "-C", str(bare), "for-each-ref", "--format=%(refname:lstrip=2)", "refs/remotes/"]
+    )
+    return frozenset(line for line in output.split("\n") if line)
 
 
 def _head_branch(bare: Path) -> str | None:
@@ -202,22 +208,18 @@ def _head_branch(bare: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def _worktrees(bare: Path) -> tuple[tuple[Path, ...], frozenset[str]]:
+def _registrations(bare: Path) -> tuple[_Registration, ...]:
     listing = git.read(["git", "-C", str(bare), "worktree", "list", "--porcelain"])
-    prunable: list[Path] = []
-    checked_out: set[str] = set()
+    found: list[_Registration] = []
     path: Path | None = None
     branch: str | None = None
-    is_prunable = False
+    dead = False
 
     def close() -> None:
-        nonlocal path, branch, is_prunable
+        nonlocal path, branch, dead
         if path is not None:
-            if is_prunable:
-                prunable.append(path)
-            if branch is not None:
-                checked_out.add(branch)
-        path, branch, is_prunable = None, None, False
+            found.append(_Registration(path, branch, dead))
+        path, branch, dead = None, None, False
 
     for line in listing.split("\n"):
         if not line:
@@ -228,9 +230,9 @@ def _worktrees(bare: Path) -> tuple[tuple[Path, ...], frozenset[str]]:
         elif line.startswith("branch refs/heads/"):
             branch = line[len("branch refs/heads/"):]
         elif line == "prunable" or line.startswith("prunable "):
-            is_prunable = True
+            dead = True
     close()
-    return tuple(prunable), frozenset(checked_out)
+    return tuple(found)
 
 
 def _local_branches(bare: Path) -> tuple[str, ...]:
@@ -238,12 +240,3 @@ def _local_branches(bare: Path) -> tuple[str, ...]:
         ["git", "-C", str(bare), "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads/"]
     )
     return tuple(line.strip() for line in output.split("\n") if line.strip())
-
-
-def _dead_entries() -> tuple[Path, ...]:
-    return tuple(
-        path
-        for path in index.read()
-        if not (path / ".ow" / "config.toml").exists()
-        and not stacks.detect_multi_workspace(path)
-    )

@@ -1,44 +1,40 @@
-"""`ow run` — run a workspace or multi-stack workspace (mono TTY or native multi-process)."""
+"""`ow run` — start a workspace or the stacks of a multi-stack workspace, in the background or attached."""
 
 from __future__ import annotations
 
-import contextlib
 import os
-import shutil
+import re
+import shlex
 import signal
 import subprocess
 import sys
-import tempfile
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from ow import term
-from ow.commands._repos import pr_local_ref
+from ow.commands import stop
 from ow.commands._runtime import (
-    Target,
-    combined_plugins,
+    EXIT_INTERRUPTED,
+    enclosing_multi,
     exit_status,
     open_target,
     plugin_running,
     run_command,
+    running_probe,
+    scoped_answer,
 )
-from ow.commands._shared import known_repo_catalog, prepare_services
-from ow.commands._specs import deduplicate_name, parse_unit_spec
-from ow.commands._workspace import (
-    UnitMode,
-    create_workspace_unit,
-    resolve_required_spec,
-    stack_info,
-)
-from ow.core import git, refresh, runtime, stacks
-from ow.core.paths import repos_dir
-from ow.core.plugins import ResolvedSpec, RunCommand
-from ow.core.session import global_settings, open_session
+from ow.commands._shared import prepare_services, print_service_lines
+from ow.commands._workspace import stack_info
+from ow.commands.logs import entries_for
+from ow.commands.stop import plugin_stop
+from ow.core import git, launch, refresh, runtime, stacks
+from ow.core.plugins import RunCommand
 from ow.core.workspace import resolve_target_root
 from ow.errors import OwError, UsageError
-from ow.recipes.removal import pr_ref_of
 
 if TYPE_CHECKING:
     from ow.core.plugins import Plugins
@@ -48,108 +44,174 @@ _ANSI_COLORS = ("\033[36m", "\033[33m", "\033[35m", "\033[32m", "\033[34m")
 _ANSI_RESET = "\033[0m"
 
 
-def _branch_uses_pr_ref(bare: Path, pr_ref: str, *, pr: str | None = None) -> bool:
-    """Whether any local branch in `bare` records the identity `pr`, or one fetched into `pr_ref`."""
-    res = git.run(["git", "-C", str(bare), "config", "--get-regexp", r"^branch\..*\.ow-pr$"])
-    if res.returncode != 0:
-        return False
-    expected = pr.strip().lower() if pr else None
-    for line in res.stdout.splitlines():
-        val = line.split(" ", 1)[-1].strip().lower()
-        if expected is not None:
-            if val == expected:
-                return True
-        elif pr_ref_of(val) == pr_ref:
-            return True
-    return False
-
-
-def _cleanup_ephemeral(
-    root: Path,
-    plugins: Plugins,
-    *,
-    resolved: ResolvedSpec | None = None,
-) -> None:
-    """Remove worktrees, orphan ephemeral PR refs, and the temporary workspace directory."""
+def _split_stack_args(raw: str) -> tuple[str, tuple[str, ...]]:
+    """Split `WS:"ARGS"` at its first `:` (not a `://`) into the workspace or stack and its shell-split arguments."""
+    parts = re.split(r":(?!//)", raw, maxsplit=1)
+    name = parts[0].strip()
+    if len(parts) == 1:
+        return name, ()
+    if not name:
+        raise UsageError(f"missing workspace before ':' in {raw!r}")
     try:
-        session = open_session(str(root), need_workspace=False, plugins=plugins)
-        for loc in session.locations:
-            git.run(["git", "-C", str(loc.bare), "worktree", "remove", "--force", str(loc.path)])
-            git.run(["git", "-C", str(loc.bare), "worktree", "prune"])
-        if resolved is not None:
-            for spec in resolved.repos:
-                if not spec.fetch_ref:
-                    continue
-                bare = repos_dir() / f"{spec.name}.git"
-                if not bare.is_dir():
-                    continue
-                pr_ref, _num = pr_local_ref(spec.fetch_ref, spec.branch)
-                if not _branch_uses_pr_ref(bare, pr_ref, pr=spec.pr):
-                    git.run(["git", "-C", str(bare), "update-ref", "-d", pr_ref])
-    except Exception as exc:
-        term.warn(f"ephemeral cleanup for {root.name} incomplete: {exc}")
-    finally:
-        try:
-            shutil.rmtree(root)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            term.warn(f"could not remove temporary directory {root}: {exc}")
-
-
-def _find_runner_with_name(
-    ws: Workspace, plugins: Plugins, args: tuple[str, ...], *, detach: bool = False
-) -> tuple[str, RunCommand] | None:
-    """Return `(plugin_name, RunCommand)` for the first enabled plugin answering `ow_runner`, or None."""
-    hit = plugins.first_with_name("ow_runner", ws=ws, args=args, detach=detach)
-    if hit is not None and isinstance(hit[1], RunCommand):
-        return hit[0], hit[1]
-    return None
+        return name, tuple(shlex.split(parts[1]))
+    except ValueError as exc:
+        raise UsageError(f"invalid arguments in {raw!r}: {exc}") from exc
 
 
 def _find_runner(
-    ws: Workspace, plugins: Plugins, args: tuple[str, ...], *, detach: bool = False
+    ws: Workspace | None,
+    plugins: Plugins,
+    args: tuple[str, ...],
+    multi: stacks.MultiWorkspace | None,
 ) -> RunCommand | None:
-    """Return the first RunCommand contributed by an enabled plugin for `ws`, or None."""
-    hit = _find_runner_with_name(ws, plugins, args, detach=detach)
-    return hit[1] if hit is not None else None
+    """The command of the first enabled plugin answering `ow_runner` for that scope, or None.
+
+    `ws` None asks for the whole multi-stack root `multi`; otherwise `ws` is one workspace or stack
+    and `multi` its multi-stack root (None for a mono-stack workspace).
+    """
+    hit = scoped_answer(plugins, "ow_runner", ws, multi, args=args)
+    return hit[1] if hit is not None and isinstance(hit[1], RunCommand) else None
 
 
-def _select_runner(
-    ws: Workspace, plugins: Plugins, args: tuple[str, ...], *, detach: bool = False
-) -> tuple[str, RunCommand]:
-    hit = _find_runner_with_name(ws, plugins, args, detach=detach)
-    if hit is None:
-        raise UsageError(
-            f"no runner available for workspace {ws.name!r}; ensure a runnable plugin (e.g. odoo) is enabled"
-        )
-    return hit
+def _stack_command(
+    ws: Workspace,
+    plugins: Plugins,
+    args: tuple[str, ...],
+    multi: stacks.MultiWorkspace | None,
+    *,
+    env: bool = False,
+) -> RunCommand | None:
+    """What `ow run` starts for `ws`: its `run.command`, else its plugins' runner, given `run.args` then `args`.
+
+    With `env`, the `OW_*` variables of `launch.ow_env` go under the command's own `env`.
+    """
+    full = launch.run_args(ws) + args
+    cmd = launch.configured_runner(ws, full) or _find_runner(ws, plugins, full, multi)
+    if cmd is not None and env:
+        exported = launch.ow_env(ws, plugins, root=multi.root if multi is not None else None)
+        cmd = replace(cmd, env={**exported, **cmd.env})
+    return cmd
 
 
-def _ensure_not_running(workspaces: Sequence[Workspace], plugins: Plugins) -> None:
-    """Refuse to start a workspace/stack that already has live background processes."""
-    for ws in workspaces:
-        proc = runtime.running_for_workspace(ws)
-        if proc is not None:
-            raise UsageError(
-                f"{ws.name} is already running (pid {proc.pid}); run `ow stop` or `ow logs -f`"
-            )
-        plugin_procs = plugin_running(ws, plugins)
-        if plugin_procs:
-            detail = ", ".join(plugin_procs)
-            raise UsageError(
-                f"{ws.name} is already running ({detail}); run `ow stop` or `ow logs -f`"
-            )
+@dataclass(frozen=True)
+class _Unit:
+    """One thing `ow run` starts: a workspace or stack (`ws`), or a multi-stack root as a whole (`ws` None).
+
+    `multi` is the multi-stack root its hooks get (None for a mono-stack workspace), `args` the
+    arguments of this invocation and `cmd` the command to run, once resolved.
+    """
+
+    label: str
+    ws: Workspace | None
+    multi: stacks.MultiWorkspace | None
+    args: tuple[str, ...]
+    cmd: RunCommand | None = None
+
+    @property
+    def workspaces(self) -> tuple[Workspace, ...]:
+        if self.ws is not None:
+            return (self.ws,)
+        assert self.multi is not None
+        return tuple(self.multi.stacks)
+
+    @property
+    def root(self) -> Path:
+        """The directory holding the `.ow/` its detached process is tracked in."""
+        if self.ws is not None:
+            return runtime.runtime_root(self.ws)
+        assert self.multi is not None
+        return self.multi.root
+
+    @property
+    def process_label(self) -> str:
+        """The name its pid and log files carry."""
+        if self.ws is not None:
+            return self.ws.name
+        assert self.multi is not None
+        return self.multi.name
+
+    @property
+    def stop_timeout(self) -> float:
+        return launch.stop_timeout(self.workspaces[0])
 
 
-def _announce_plugin_runner(target_name: str, plugin_name: str, plugins: Plugins, *, always: bool) -> None:
-    """Print which plugin is executing `ow run` (always for multi-runners, and for external plugins)."""
-    ext_map = dict(plugins.external_plugins)
-    if plugin_name in ext_map:
-        shown = git.display_path(ext_map[plugin_name])
-        term.out(f"# starting {target_name} (plugin {plugin_name}: {shown})")
-    elif always:
-        term.out(f"# starting {target_name} (plugin {plugin_name})")
+def _unit_command(unit: _Unit, plugins: Plugins, *, env: bool = False) -> RunCommand | None:
+    if unit.ws is None:
+        return _find_runner(None, plugins, unit.args, unit.multi)
+    return _stack_command(unit.ws, plugins, unit.args, unit.multi, env=env)
+
+
+@dataclass(frozen=True)
+class _Running:
+    """The detached processes and plugin-reported services a unit already has."""
+
+    procs: tuple[runtime.RunningProcess, ...] = ()
+    services: tuple[str, ...] = ()
+
+    def __bool__(self) -> bool:
+        return bool(self.procs or self.services)
+
+    def describe(self) -> str:
+        return ", ".join((*(f"pid {proc.pid}" for proc in self.procs), *self.services))
+
+
+def _running(unit: _Unit, plugins: Plugins) -> _Running:
+    if unit.ws is not None:
+        proc = runtime.running_for_workspace(unit.ws)
+        return _Running((proc,) if proc is not None else (), tuple(plugin_running(unit.ws, plugins)))
+    assert unit.multi is not None
+    services = [item for stack in unit.multi.stacks for item in plugin_running(stack, plugins)]
+    return _Running(tuple(runtime.list_running(unit.multi.root)), tuple(services))
+
+
+def _stop(unit: _Unit, plugins: Plugins, running: _Running) -> None:
+    """Stop what `running` describes: the detached processes, then what the plugins run."""
+    for proc in running.procs:
+        runtime.stop_process(unit.root, proc, timeout=unit.stop_timeout)
+    if running.services:
+        _stopped, rc = plugin_stop(plugins, unit.ws, unit.multi)
+        if rc != 0:
+            raise UsageError(f"{unit.label} failed to stop (exit {rc})")
+
+
+@dataclass(frozen=True)
+class _Entry:
+    """What `ow run` does with one unit: nothing to run (`idle`), never run (`off`, `run.enabled` false),
+    already running (`keep`) or `launch`.
+
+    A launch is `attached` to the terminal or detached, and stops `running` first when it restarts a unit.
+    """
+
+    unit: _Unit
+    action: Literal["idle", "off", "keep", "launch"]
+    attached: bool = False
+    running: _Running | None = None
+
+
+def _plan(unit: _Unit, plugins: Plugins, *, foreground: bool, reset: bool) -> _Entry:
+    """Decide what to do with `unit`.
+
+    A one-shot command (`RunCommand.foreground`) runs attached beside a running stack. Otherwise a
+    running stack is left alone, restarted when this run brings arguments or `--reset`, and refused
+    when `-fg` would have to follow it.
+    """
+    if unit.ws is not None and not launch.enabled(unit.ws):
+        return _Entry(unit, "off")
+    cmd = _unit_command(unit, plugins)
+    if cmd is None:
+        return _Entry(unit, "idle")
+    unit = replace(unit, cmd=cmd)
+    attached = foreground or cmd.foreground
+    running = _running(unit, plugins)
+    if not running:
+        return _Entry(unit, "launch", attached)
+    if cmd.foreground and not reset:
+        return _Entry(unit, "launch", True)
+    if reset or unit.args:
+        return _Entry(unit, "launch", attached, running)
+    if foreground:
+        raise UsageError(f"{unit.label} is running in the background; follow it with `ow logs -f`")
+    return _Entry(unit, "keep", running=running)
 
 
 def _signal_group(proc: subprocess.Popen[str], sig: signal.Signals) -> None:
@@ -364,117 +426,233 @@ def _run_workspaces(
     fail_fast: bool = False,
     reset: bool = False,
     yes: bool = False,
-    detach: bool = False,
+    foreground: bool = False,
     multi: stacks.MultiWorkspace | None = None,
 ) -> int:
-    """Run one workspace directly (TTY) or several in parallel; `-d` detaches them under a launch lock."""
-    guard = (
-        runtime.launch_lock(runtime.runtime_root(ws) for _label, ws, _args in items)
-        if detach
-        else contextlib.nullcontext()
-    )
-    with guard:
-        return _launch(
-            items, plugins, fail_fast=fail_fast, reset=reset, yes=yes, detach=detach, multi=multi
-        )
+    """Run one workspace or several stacks: `multi` is the multi-stack root being run, else each stack's own."""
+    units = [
+        _Unit(label, ws, multi if multi is not None else enclosing_multi(ws, plugins), args)
+        for label, ws, args in items
+    ]
+    return _launch(units, plugins, fail_fast=fail_fast, reset=reset, yes=yes, foreground=foreground)
 
 
 def _launch(
-    items: Sequence[tuple[str, Workspace, tuple[str, ...]]],
+    units: Sequence[_Unit],
     plugins: Plugins,
     *,
     fail_fast: bool,
     reset: bool,
     yes: bool,
-    detach: bool,
-    multi: stacks.MultiWorkspace | None,
+    foreground: bool,
 ) -> int:
-    if len(items) == 1:
-        _label, ws, args = items[0]
-        # Verify a runner exists before starting services, then re-resolve after syncing generated files.
-        _select_runner(ws, plugins, args, detach=detach)
-        if not args or detach:
-            _ensure_not_running((ws,), plugins)
-        if reset:
-            _confirm_reset((ws,), plugins, yes=yes)
-        prepare_services((ws,), plugins)
-        _refresh_before_run((ws,), plugins, multi=multi)
-        plugin_name, cmd = _select_runner(ws, plugins, args, detach=detach)
-        if reset:
-            _reset_workspaces((ws,), plugins)
-        _announce_plugin_runner(ws.name, plugin_name, plugins, always=False)
-        if detach and not cmd.self_detaching:
-            root = runtime.runtime_root(ws)
-            proc = runtime.start_detached(root, ws.name, cmd.argv, cwd=cmd.cwd, env=cmd.env)
-            term.out(f"# started {ws.name} (pid {proc.pid}, logs: {git.display_path(proc.log_path)})")
-            return 0
-        return run_command(cmd)
+    """Start the units (detached ones under a launch lock), then run the attached ones on the terminal."""
+    with runtime.launch_lock(unit.root for unit in units):
+        attached = _start(units, plugins, reset=reset, yes=yes, foreground=foreground)
+    return _run_attached(attached, plugins, fail_fast=fail_fast) if attached else 0
 
-    runnable_items: list[tuple[str, Workspace, tuple[str, ...]]] = []
-    for label, ws, args in items:
-        if _find_runner(ws, plugins, args, detach=detach) is None:
-            term.out(f"# {label}: no runner available, skipping")
+
+def _start(
+    units: Sequence[_Unit], plugins: Plugins, *, reset: bool, yes: bool, foreground: bool
+) -> list[_Unit]:
+    """Plan every unit, restart those that must, prepare services, start the detached ones and report.
+
+    Returns the units left to run attached.
+    """
+    entries = [_plan(unit, plugins, foreground=foreground, reset=reset) for unit in units]
+    if all(entry.action in ("idle", "off") for entry in entries):
+        if len(units) == 1 and entries[0].action == "off":
+            raise UsageError(
+                f"{units[0].label}: run.enabled is false; `ow config set run.enabled true` there to run it"
+            )
+        if len(units) == 1:
+            raise UsageError(
+                f"no runner available for workspace {units[0].label!r}; ensure a runnable plugin (e.g. odoo) is enabled"
+            )
+        raise UsageError(f"no runnable stacks among: {', '.join(unit.label for unit in units)}")
+
+    launching = [entry for entry in entries if entry.action == "launch"]
+    services: list[str] = []
+    ready: list[_Entry] = []
+    if launching:
+        workspaces = [ws for entry in launching for ws in entry.unit.workspaces]
+        if reset:
+            _confirm_reset(workspaces, plugins, yes=yes)
+        for entry in launching:
+            if entry.running:
+                term.out(f"# {entry.unit.label}: restarting (was {entry.running.describe()})")
+                _stop(entry.unit, plugins, entry.running)
+        services = prepare_services(workspaces, plugins)
+        for entry in launching:
+            _refresh_before_run(entry.unit.workspaces, plugins, multi=entry.unit.multi)
+        # Resolved again now that services and generated files are in place.
+        for entry in launching:
+            cmd = _unit_command(entry.unit, plugins, env=True)
+            if cmd is None:
+                raise UsageError(f"no runner available for {entry.unit.label!r}")
+            ready.append(replace(entry, unit=replace(entry.unit, cmd=cmd)))
+        if reset:
+            _reset_workspaces(workspaces, plugins)
+
+    outcome = _start_detached([entry.unit for entry in ready if not entry.attached])
+    _report(entries, outcome, services, plugins)
+    return [entry.unit for entry in ready if entry.attached]
+
+
+def _start_detached(units: Sequence[_Unit]) -> dict[str, str]:
+    """Start each unit in the background; `{label: what the report says}`. One failing stops those already started."""
+    outcome: dict[str, str] = {}
+    started: list[tuple[Path, runtime.RunningProcess, float]] = []
+    try:
+        for unit in units:
+            cmd = unit.cmd
+            assert cmd is not None
+            if cmd.self_detaching:
+                rc = run_command(cmd)
+                if rc != 0:
+                    raise UsageError(f"{unit.label} failed to start (exit {rc})")
+                outcome[unit.label] = "started"
+                continue
+            proc = runtime.start_detached(unit.root, unit.process_label, cmd.argv, cwd=cmd.cwd, env=cmd.env)
+            started.append((unit.root, proc, unit.stop_timeout))
+            outcome[unit.label] = f"logs: {_display_log(proc.log_path)}"
+    except Exception:
+        for root, proc, timeout in reversed(started):
+            runtime.stop_process(root, proc, timeout=timeout)
+        raise
+    return outcome
+
+
+def _display_log(path: Path) -> str:
+    """`path` relative to the current directory when it is inside it, else as git shows paths."""
+    try:
+        return shlex.quote(path.resolve().relative_to(Path.cwd().resolve()).as_posix())
+    except (ValueError, OSError):
+        return git.display_path(path)
+
+
+_SERVICE_LINE = re.compile(r"^([\w.-]+): (\S+)(?: \((.*)\))?$")
+
+
+def _report(entries: Sequence[_Entry], outcome: Mapping[str, str], services: Sequence[str], plugins: Plugins) -> None:
+    """Print one aligned row per unit that is not attached, then the services' rows; the services alone as `# ` lines.
+
+    A service line is `<service>: <address> (<extra>)`; one that is not shaped so stays a `# ` line.
+    """
+    rows: list[tuple[str, str, str]] = []
+    for entry in entries:
+        unit = entry.unit
+        if entry.action == "idle":
+            rows.append((unit.label, "(nothing to run)", ""))
             continue
-        runnable_items.append((label, ws, args))
-
-    if not runnable_items:
-        names = ", ".join(label for label, _, _ in items)
-        raise UsageError(f"no runnable stacks among: {names}")
-
-    runnable_ws = [ws for _label, ws, _args in runnable_items]
-    _ensure_not_running(runnable_ws, plugins)
-    if reset:
-        _confirm_reset(runnable_ws, plugins, yes=yes)
-    prepare_services(runnable_ws, plugins)
-    _refresh_before_run(runnable_ws, plugins, multi=multi)
-
-    runnable: list[tuple[str, Workspace, str | None, RunCommand]] = []
-    for label, ws, args in runnable_items:
-        cmd = _find_runner(ws, plugins, args, detach=detach)
-        if cmd is not None:
-            runnable.append((label, ws, stack_info(ws, plugins).note, cmd))
-
-    if not runnable:
-        names = ", ".join(label for label, _, _ in runnable_items)
-        raise UsageError(f"no runnable stacks among: {names}")
-
-    if reset:
-        _reset_workspaces(runnable_ws, plugins)
-
-    if detach:
-        started: list[tuple[Path, runtime.RunningProcess]] = []
-        try:
-            for label, ws, _note, cmd in runnable:
-                if cmd.self_detaching:
-                    rc = run_command(cmd)
-                    if rc != 0:
-                        raise UsageError(f"{label} failed to start (exit {rc})")
-                    continue
-                root = runtime.runtime_root(ws)
-                proc = runtime.start_detached(root, ws.name, cmd.argv, cwd=cmd.cwd, env=cmd.env)
-                started.append((root, proc))
-                term.out(f"# started {label} (pid {proc.pid}, logs: {git.display_path(proc.log_path)})")
-        except Exception:
-            for root, proc in reversed(started):
-                runtime.stop_process(root, proc)
-            raise
-        return 0
-
-    if len(runnable) == 1:
-        return run_command(runnable[0][3])
-
-    return _run_multi([(label, note, cmd) for label, _ws, note, cmd in runnable], fail_fast=fail_fast)
+        if entry.action == "off":
+            rows.append((unit.label, "(not run: run.enabled = false)", ""))
+            continue
+        if entry.action == "keep":
+            assert entry.running is not None
+            extra = f"already running ({entry.running.describe()})"
+        elif unit.label in outcome:
+            extra = outcome[unit.label]
+        else:
+            continue
+        url = launch.stack_url(unit.ws, plugins) if unit.ws is not None else None
+        rows.append((unit.label, url or "-", extra))
+    if not rows:
+        print_service_lines(services)
+        return
+    others: list[str] = []
+    for line in services:
+        match = _SERVICE_LINE.match(line)
+        if match is None:
+            others.append(line)
+        else:
+            rows.append((match[1], match[2], match[3] or ""))
+    print_service_lines(others)
+    widths = [max(len(row[col]) for row in rows) for col in range(2)]
+    for name, address, extra in rows:
+        term.out(f"{name:<{widths[0]}}  {address:<{widths[1]}}  {extra}".rstrip())
+    if any(entry.action == "keep" or entry.unit.label in outcome for entry in entries):
+        term.out("# follow: ow logs -f · stop: ow stop")
 
 
-def _find_multi_runner(
-    multi: stacks.MultiWorkspace, plugins: Plugins, args: tuple[str, ...], *, detach: bool = False
-) -> tuple[str, RunCommand] | None:
-    """Return `(plugin_name, RunCommand)` for the first enabled plugin answering `ow_multi_runner`, or None."""
-    ws_ctx = multi.stacks[0] if multi.stacks else None
-    hit = plugins.first_with_name("ow_multi_runner", ws=ws_ctx, multi=multi, args=args, detach=detach)
-    if hit is not None and isinstance(hit[1], RunCommand):
-        return hit[0], hit[1]
-    return None
+def _run_attached(units: Sequence[_Unit], plugins: Plugins, *, fail_fast: bool) -> int:
+    """Run the units on the terminal: one inherits it, several run in parallel with prefixed output."""
+    if any(unit.cmd.self_detaching for unit in units):
+        return _run_foreground_with_services(units, plugins, fail_fast=fail_fast)
+    if len(units) == 1:
+        return run_command(units[0].cmd)
+    return _run_multi(_multi_entries(units, plugins), fail_fast=fail_fast)
+
+
+def _multi_entries(units: Sequence[_Unit], plugins: Plugins) -> list[tuple[str, str | None, RunCommand]]:
+    """The `(label, note, command)` entries `_run_multi` takes."""
+    return [
+        (unit.label, stack_info(unit.ws, plugins).note if unit.ws is not None else None, unit.cmd)
+        for unit in units
+    ]
+
+
+Scope = tuple["Workspace | None", "stacks.MultiWorkspace | None"]
+
+
+def _run_foreground_with_services(runnable: Sequence[_Unit], plugins: Plugins, *, fail_fast: bool) -> int:
+    """Run stacks of which some are self-detaching: start those, run the others on the terminal
+    (or follow the services' logs when there are no others), then stop the started services."""
+    started: list[Scope] = []
+    result = 0
+    try:
+        for unit in runnable:
+            if not unit.cmd.self_detaching:
+                continue
+            started.append((unit.ws, unit.multi))
+            rc = run_command(unit.cmd)
+            if rc != 0:
+                raise UsageError(f"{unit.label} failed to start (exit {rc})")
+        plain = [unit for unit in runnable if not unit.cmd.self_detaching]
+        if not plain:
+            result = _follow_services(plugins, started)
+        elif len(plain) == 1:
+            result = run_command(plain[0].cmd)
+        else:
+            result = _run_multi(_multi_entries(plain, plugins), fail_fast=fail_fast)
+    finally:
+        stop_rc = _stop_services(plugins, started)
+    return result or stop_rc
+
+
+def _follow_services(plugins: Plugins, scopes: Sequence[Scope]) -> int:
+    """Follow the logs of the services just started, as `ow logs -f` does, until none is running or Ctrl+C.
+
+    Returns 130 when interrupted. Without a plugin reporting what runs (`ow_running`) there is
+    nothing to wait on but Ctrl+C.
+    """
+    entries: list[tuple[str, Path]] = []
+    probes = []
+    tracked = False
+    for ws, multi in scopes:
+        entries.extend(entries_for(plugins, ws, multi))
+        workspaces = (ws,) if ws is not None else (multi.stacks if multi is not None else ())
+        probes.append(running_probe(plugins, workspaces, multi if ws is None else None))
+        tracked = tracked or any(plugins.implementers("ow_running", w) for w in workspaces)
+    running = (lambda: any(probe() for probe in probes)) if tracked else None
+    if entries:
+        return runtime.follow_files(entries, lines=50, follow=True, running=running)
+    try:
+        while running is None or running():
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+    return 0
+
+
+def _stop_services(plugins: Plugins, scopes: Sequence[Scope]) -> int:
+    """Run `ow_stop` for every scope whose services were started; the first non-zero exit code."""
+    exit_code = 0
+    for ws, multi in scopes:
+        _stopped, rc = plugin_stop(plugins, ws, multi)
+        if rc != 0 and exit_code == 0:
+            exit_code = rc
+    return exit_code
 
 
 def _exec_multi_runner(
@@ -484,34 +662,32 @@ def _exec_multi_runner(
     *,
     reset: bool,
     yes: bool,
-    detach: bool,
+    foreground: bool,
 ) -> int:
-    """Prepare services, sync stale files, and run a plugin's `ow_multi_runner` (foreground or detached)."""
-    guard = runtime.launch_lock((multi.root,)) if detach else contextlib.nullcontext()
-    with guard:
-        if not args or detach:
-            _ensure_not_running(multi.stacks, plugins)
-        if reset:
-            _confirm_reset(multi.stacks, plugins, yes=yes)
-        prepare_services(multi.stacks, plugins)
-        _refresh_before_run(multi.stacks, plugins, multi=multi)
-        multi_hit = _find_multi_runner(multi, plugins, args, detach=detach)
-        assert multi_hit is not None
-        plugin_name, multi_cmd = multi_hit
-        if reset:
-            _reset_workspaces(multi.stacks, plugins)
-        _announce_plugin_runner(multi.name, plugin_name, plugins, always=True)
-        if detach and not multi_cmd.self_detaching:
-            proc = runtime.start_detached(
-                multi.root, multi.name, multi_cmd.argv, cwd=multi_cmd.cwd, env=multi_cmd.env
-            )
-            term.out(f"# started {multi.name} (pid {proc.pid}, logs: {git.display_path(proc.log_path)})")
-            return 0
-        return run_command(multi_cmd)
+    """Run the plugin's whole-root `ow_runner` answer for a multi-stack workspace."""
+    return _launch(
+        [_Unit(multi.name, None, multi, args)],
+        plugins,
+        fail_fast=False,
+        reset=reset,
+        yes=yes,
+        foreground=foreground,
+    )
 
 
-def _looks_like_target_spec(token: str) -> bool:
-    return any(sym in token for sym in ("#", "@", ",", "://", "/pull/", "/runbot/"))
+def _stop_others_first(plugins: Plugins, roots: Sequence[Path], *, yes: bool) -> None:
+    """One workspace at a time: offer to stop the other running ones before starting `roots`.
+
+    Asked on a terminal (yes by default), done with `yes`; without either, ow starts beside them.
+    """
+    others = stop.running_elsewhere(plugins, exclude={stop.workspace_root(root) for root in roots})
+    if not others:
+        return
+    what = stop.describe(others)
+    if yes or (term.interactive() and term.confirm(f"{what}. Stop {stop.pronoun(others)} first?", default=True)):
+        stop.stop_running(others)
+    elif not term.interactive():
+        term.warn(f"{what}; starting beside {stop.pronoun(others)}")
 
 
 def run(
@@ -519,25 +695,16 @@ def run(
     *,
     items: Sequence[str] = (),
     workspace: str | None = None,
-    tmp: bool = False,
     fail_fast: bool = False,
     reset: bool = False,
     yes: bool = False,
-    detach: bool = False,
+    foreground: bool = False,
     extra_args: Sequence[str] = (),
     cwd: Path | None = None,
 ) -> int:
-    """Run a workspace or multi-stack workspace (or create temporary stack(s) with `--tmp`).
-
-    `plugins` is the built-in set; every workspace opened here brings its own in-repo plugins
-    and the run then goes through that one set.
-    """
+    """Start a workspace or multi-stack workspace, attached or in the background."""
     if items and workspace is not None:
         raise UsageError("pass either WS or -w/--workspace, not both")
-    if tmp and detach:
-        raise UsageError("cannot combine -d/--detach with --tmp")
-    if tmp and not items:
-        raise UsageError("--tmp requires at least one SPEC (e.g. `ow run --tmp enterprise#12345`)")
     if len(items) > 1 and extra_args:
         raise UsageError(
             'cannot combine `-- ARGS` with more than one WS or SPEC; pass per-stack arguments as WS:"ARGS"'
@@ -548,66 +715,10 @@ def run(
     base_cwd = (cwd or Path.cwd()).resolve()
     passthrough = tuple(extra_args)
 
-    # Mode 1: Ephemeral `--tmp` run (1 or more specs, optional names, non-colliding ports)
-    if tmp:
-        catalog = known_repo_catalog(plugins)
-        settings = global_settings(plugins)
-        ephemeral_parent = Path(tempfile.mkdtemp(prefix="ow-run-"))
-        created_ephemerals: list[tuple[Path, ResolvedSpec]] = []
-        try:
-            taken: set[str] = set()
-            pending: list[dict[str, object]] = []
-            opened: list[Target] = []
-            to_run: list[tuple[str, Workspace, tuple[str, ...]]] = []
-
-            for raw in items:
-                unit = parse_unit_spec(raw, allow_run_args=True)
-                resolved = resolve_required_spec(unit.spec, plugins, catalog, settings)
-                if unit.name is not None:
-                    if unit.name in taken:
-                        raise UsageError(f"duplicate stack name {unit.name!r}")
-                    taken.add(unit.name)
-                    label = unit.name
-                else:
-                    label = deduplicate_name(resolved.name, taken)
-
-                unit_root = ephemeral_parent / label
-                created, code = create_workspace_unit(
-                    plugins,
-                    root=unit_root,
-                    resolved=resolved,
-                    mode=UnitMode.ephemeral(
-                        is_stack=len(items) > 1,
-                        parent_multi_root=ephemeral_parent if len(items) > 1 else None,
-                    ),
-                    pending=pending if len(items) > 1 else None,
-                )
-                created_ephemerals.append((created.root, resolved))
-                if code != 0:
-                    return code
-                target = open_target(created.root, "workspace", plugins)
-                opened.append(target)
-                combined_args = unit.extra_args + (passthrough if len(items) == 1 else ())
-                to_run.append((label, target.workspace, combined_args))
-
-            return _run_workspaces(
-                to_run,
-                combined_plugins(plugins, opened),
-                fail_fast=fail_fast,
-                reset=reset,
-                yes=yes,
-            )
-        finally:
-            try:
-                for root, resolved in reversed(created_ephemerals):
-                    _cleanup_ephemeral(root, plugins, resolved=resolved)
-            finally:
-                if ephemeral_parent.exists():
-                    shutil.rmtree(ephemeral_parent, ignore_errors=True)
-
     # Mode 2: No positional items (`ow run` or `ow run -w WS`)
     if not items:
         root, kind = resolve_target_root(workspace, cwd=base_cwd)
+        _stop_others_first(plugins, (root,), yes=yes)
         target = open_target(root, kind, plugins)
         if target.multi is None:
             ws = target.workspace
@@ -617,19 +728,19 @@ def run(
                 fail_fast=fail_fast,
                 reset=reset,
                 yes=yes,
-                detach=detach,
+                foreground=foreground,
             )
 
         multi = target.multi
-        if _find_multi_runner(multi, target.plugins, passthrough, detach=detach) is not None:
+        if _find_runner(None, target.plugins, passthrough, multi) is not None:
             return _exec_multi_runner(
-                multi, target.plugins, passthrough, reset=reset, yes=yes, detach=detach
+                multi, target.plugins, passthrough, reset=reset, yes=yes, foreground=foreground
             )
         if passthrough:
             runnable_ws = [
                 ws
                 for ws in multi.stacks
-                if _find_runner(ws, target.plugins, passthrough, detach=detach) is not None
+                if _stack_command(ws, target.plugins, passthrough, multi) is not None
             ]
             if len(runnable_ws) > 1:
                 names = ", ".join(ws.name for ws in runnable_ws)
@@ -644,45 +755,34 @@ def run(
             fail_fast=fail_fast,
             reset=reset,
             yes=yes,
-            detach=detach,
+            foreground=foreground,
             multi=multi,
         )
 
-    # Mode 3: Positional workspaces without `--tmp` -> existing workspace(s) or stack(s) only
+    # Mode 3: Positional workspaces -> existing workspace(s) or stack(s) only
     to_run = []
-    opened = []
+    roots: list[Path] = []
     for raw in items:
-        unit = parse_unit_spec(raw, allow_run_args=True)
-        lookup = unit.name if unit.name is not None else unit.spec
-        if unit.name is not None:
-            raise UsageError(
-                f"unexpected '=' in {raw!r}; did you mean `ow run --tmp {raw}`, "
-                "or run `ow init` first?"
-            )
+        lookup, stack_args = _split_stack_args(raw)
         try:
             root, kind = resolve_target_root(lookup, cwd=base_cwd)
         except UsageError as exc:
-            if _looks_like_target_spec(raw):
-                raise UsageError(
-                    f"unknown workspace or stack {lookup!r}; did you mean `ow run --tmp {raw}`, "
-                    "or initialize a workspace with `ow init` first?"
-                ) from exc
-            raise UsageError(
-                f"unknown workspace or stack {lookup!r}; pass --tmp for an ephemeral run, "
-                "or initialize a workspace with `ow init` first"
-            ) from exc
+            raise UsageError(f"unknown workspace or stack {lookup!r}") from exc
 
-        combined_args = unit.extra_args + (passthrough if len(items) == 1 else ())
+        roots.append(root)
+        combined_args = stack_args + (passthrough if len(items) == 1 else ())
         target = open_target(root, kind, plugins)
-        opened.append(target)
         if target.multi is None:
+            if not launch.enabled(target.workspace):
+                raise UsageError(
+                    f"{target.workspace.name}: run.enabled is false; `ow config set run.enabled true` there to run it"
+                )
             to_run.append((target.workspace.name, target.workspace, combined_args))
             continue
-        if len(items) == 1 and _find_multi_runner(
-            target.multi, target.plugins, combined_args, detach=detach
-        ) is not None:
+        if len(items) == 1 and _find_runner(None, target.plugins, combined_args, target.multi) is not None:
+            _stop_others_first(plugins, roots, yes=yes)
             return _exec_multi_runner(
-                target.multi, target.plugins, combined_args, reset=reset, yes=yes, detach=detach
+                target.multi, target.plugins, combined_args, reset=reset, yes=yes, foreground=foreground
             )
         if combined_args:
             raise UsageError(
@@ -691,11 +791,12 @@ def run(
         for ws in target.multi.stacks:
             to_run.append((ws.name, ws, ()))
 
+    _stop_others_first(plugins, roots, yes=yes)
     return _run_workspaces(
         to_run,
-        combined_plugins(plugins, opened),
+        plugins,
         fail_fast=fail_fast,
         reset=reset,
         yes=yes,
-        detach=detach,
+        foreground=foreground,
     )

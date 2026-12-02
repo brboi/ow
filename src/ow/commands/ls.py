@@ -16,8 +16,7 @@ if TYPE_CHECKING:
 def run(plugins: Plugins) -> int:
     """List the index's workspaces, in index order; dead entries degrade to `missing`.
 
-    `plugins` is the built-in set: no workspace is the command's own, and each listed one
-    is opened with its in-repo plugins.
+    `plugins` is the built-in set: no workspace is the command's own.
     """
     for path in index.read():
         name, detail = _inspect(path, plugins)

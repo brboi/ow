@@ -21,9 +21,7 @@ def run(session: Session) -> int:
     if code == 0 and session.workspace is not None and session.workspace.is_stack:
         parent_root = stacks.parent_multi_workspace(session.workspace.root)
         if parent_root is not None:
-            loaded = stacks.load_multi_workspace(
-                parent_root, session.plugins, discover_repo_plugins=False
-            )
+            loaded = stacks.load_multi_workspace(parent_root, session.plugins)
             if loaded is not None:
                 for wf in stacks.sync_multi_workspace_files(loaded[0], session.plugins):
                     term.out(f"wrote {wf}")

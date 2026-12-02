@@ -11,6 +11,7 @@ import tomli_w
 from ow import term
 from ow.core.git import remotes_of
 from ow.core.plan import Batch, RepoPlan, Step, run_batch
+from ow.core.plugins import Diagnostic
 from ow.core.refresh import refresh_after, refresh_workspace
 from ow.errors import PluginError
 
@@ -22,6 +23,7 @@ __all__ = [
     "known_repo_catalog",
     "prepare_services",
     "print_dropped",
+    "print_service_lines",
     "refresh_after",
     "refresh_workspace",
     "remotes_of",
@@ -30,23 +32,39 @@ __all__ = [
 ]
 
 
-def prepare_services(workspaces: Sequence[Workspace], plugins: Plugins) -> None:
-    """Invoke `ow_before_run` once across enabled plugins; failures warn without blocking."""
+def prepare_services(workspaces: Sequence[Workspace], plugins: Plugins) -> list[str]:
+    """Invoke `ow_before_run` once across enabled plugins; failures warn without blocking.
+
+    Warnings print at once. The info lines come back for the caller to show, as `print_service_lines`
+    does or as rows of its own.
+    """
     if not workspaces:
-        return
+        return []
     results = plugins.call(
         "ow_before_run",
         ws=workspaces[0],
         workspaces=tuple(workspaces),
         errors="collect",
     )
+    lines: list[str] = []
     for plugin_name, result in results:
         if isinstance(result, PluginError):
             term.warn(f"{plugin_name}: {result.cause}")
         elif isinstance(result, list):
             for line in result:
-                if isinstance(line, str) and line:
-                    term.out(f"# {line}")
+                if isinstance(line, Diagnostic) and line.level == "warning":
+                    term.warn(f"{plugin_name}: {line.text}")
+                elif isinstance(line, Diagnostic):
+                    lines.append(line.text)
+                elif isinstance(line, str) and line:
+                    lines.append(line)
+    return lines
+
+
+def print_service_lines(lines: Sequence[str]) -> None:
+    """Print the info lines `prepare_services` returned, one `# line` each."""
+    for line in lines:
+        term.out(f"# {line}")
 
 
 def known_repo_catalog(plugins: Plugins, ws: Workspace | None = None) -> dict[str, KnownRepo]:

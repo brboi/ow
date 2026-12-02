@@ -565,7 +565,7 @@ def report(projection: Projection, written: Sequence[PurePosixPath]) -> None:
 
 
 def _enclosing_multi(ws: Workspace, plugins: Plugins) -> object | None:
-    """Load the enclosing `MultiWorkspace` for a stack without re-discovering repo plugins."""
+    """Load the enclosing `MultiWorkspace` for a stack."""
     if not ws.is_stack:
         return None
     from ow.core import stacks
@@ -573,7 +573,7 @@ def _enclosing_multi(ws: Workspace, plugins: Plugins) -> object | None:
     parent = stacks.parent_multi_workspace(ws.root)
     if parent is None:
         return None
-    loaded = stacks.load_multi_workspace(parent, plugins, discover_repo_plugins=False)
+    loaded = stacks.load_multi_workspace(parent, plugins)
     return loaded[0] if loaded is not None else None
 
 

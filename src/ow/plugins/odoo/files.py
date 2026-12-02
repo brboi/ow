@@ -7,20 +7,24 @@ from collections.abc import Callable
 from configparser import ConfigParser
 from io import StringIO
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
 
 import tomli_w
 
 from ow.core.fs import json_text
-from ow.core.plugins import Diagnostic, GeneratedFile
+from ow.plugin_api import (
+    DebugLaunch,
+    Diagnostic,
+    EditorContribution,
+    GeneratedFile,
+    PythonEnvironment,
+    Repo,
+    Workspace,
+    WorkspaceVenv,
+)
 from ow.plugins.odoo.addons import workspace_addon_paths
 from ow.plugins.odoo.release import read_odoo_series, read_python_bounds
 from ow.plugins.odoo.settings import database_target, get_setting, smtp_target
-from ow.specs.editors import DebugLaunch, EditorContribution
-from ow.specs.python_env import PythonEnvironment, WorkspaceVenv, resolve_workspace_python
-
-if TYPE_CHECKING:
-    from ow.core.workspace import Repo, Workspace
+from ow.specs.python_env import resolve_workspace_python
 
 
 def python_environment(core: Repo) -> PythonEnvironment:
@@ -42,6 +46,17 @@ def odoo_venv(ws: Workspace, answers: Callable[[str], list]) -> WorkspaceVenv:
     return resolved[1]
 
 
+def _upgrade_paths(ws: Workspace) -> list[Path]:
+    """The existing `upgrade-util/src` then `upgrade/migrations` directories of `ws`'s repos."""
+    by_name = {repo.name: repo for repo in ws.repos}
+    candidates = (("upgrade-util", "src"), ("upgrade", "migrations"))
+    return [
+        path
+        for name, sub in candidates
+        if name in by_name and (path := by_name[name].path / sub).is_dir()
+    ]
+
+
 def generated_files(
     ws: Workspace,
     core: Repo,
@@ -51,17 +66,17 @@ def generated_files(
     diagnostics: list[Diagnostic] = []
     files: list[GeneratedFile] = []
 
-    # `addons_path` is comma-separated and absolute: a path holding a comma or a
-    # line break could never round-trip through it.
-    addon_paths: list[Path] = []
-    for path in workspace_addon_paths(ws, core):
+    # Comma-separated and absolute: a path holding a comma or a line break could
+    # never round-trip through `addons_path` or `upgrade_path`.
+    def representable(path: Path, key: str) -> bool:
         text = path.as_posix()
         if "," in text or "\n" in text or "\r" in text:
-            diagnostics.append(
-                Diagnostic(level="warning", text=f"addon path cannot be represented in addons_path: {text}")
-            )
-            continue
-        addon_paths.append(path)
+            diagnostics.append(Diagnostic(level="warning", text=f"path cannot be represented in {key}: {text}"))
+            return False
+        return True
+
+    addon_paths = [path for path in workspace_addon_paths(ws, core) if representable(path, "addons_path")]
+    upgrade_paths = [path for path in _upgrade_paths(ws) if representable(path, "upgrade_path")]
 
     settings = ws.settings
 
@@ -88,6 +103,8 @@ def generated_files(
         "smtp_server": smtp_server,
         "smtp_port": str(smtp_port),
     }
+    if upgrade_paths:
+        parser["options"]["upgrade_path"] = ",".join(p.as_posix() for p in upgrade_paths)
     buf = StringIO()
     parser.write(buf, space_around_delimiters=True)
     odoorc_content = buf.getvalue()

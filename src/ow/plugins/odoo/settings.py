@@ -4,15 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, TypeVar
+from typing import TypeVar
 
 from ow.core import config
-from ow.core.plugins import Diagnostic, Setting
+from ow.plugin_api import DatabaseService, Diagnostic, Setting, SmtpService, Workspace
 from ow.plugins.odoo.release import get_core, read_demo_capability
-from ow.specs.services import DatabaseService, SmtpService
-
-if TYPE_CHECKING:
-    from ow.core.workspace import Workspace
 
 _T = TypeVar("_T")
 
@@ -38,6 +34,12 @@ def _default_debug_args(ws: Workspace) -> list[str]:
     return args
 
 
+def default_db_name(ws: Workspace) -> str:
+    """`<workspace>-<stack>` for a stack, so same-named stacks of two workspaces get two databases;
+    the workspace name otherwise. (`/` is not allowed in an Odoo database name.)"""
+    return f"{ws.root.parent.name}-{ws.name}" if ws.is_stack else ws.name
+
+
 def declarations() -> list[Setting]:
     """The settings the Odoo plugin declares."""
     return [
@@ -56,8 +58,8 @@ def declarations() -> list[Setting]:
         Setting(
             key="odoo.db_name",
             type=str,
-            default=lambda ws: ws.name,
-            help="Database name (defaults to workspace name)",
+            default=default_db_name,
+            help="Database name (defaults to the workspace name, <workspace>-<stack> for a stack)",
             unique=True,
         ),
         Setting(
@@ -118,7 +120,7 @@ def declarations() -> list[Setting]:
             key="odoo.default_repos",
             type=list,
             default=["community", "enterprise"],
-            help="Default repos expanded by `@<base>` specs in `ow init` / `ow add` / `ow run --tmp`",
+            help="Default repos expanded by `@<base>` specs in `ow init` / `ow add`",
         ),
     ]
 

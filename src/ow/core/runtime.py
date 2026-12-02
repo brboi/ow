@@ -1,4 +1,4 @@
-"""Detached process tracking, stopping, and log reading for `ow run -d`, `ow stop`, and `ow logs`.
+"""Detached process tracking, stopping, and log reading for `ow run`, `ow stop`, and `ow logs`.
 
 Runtime files live exclusively under the workspace root's `.ow/` directory
 (`<root>/.ow/run/<label>.json` and `<root>/.ow/logs/<label>.log`), preserving the
@@ -119,7 +119,8 @@ def is_alive(proc: RunningProcess) -> bool:
         return False
     if not group_alive(proc.pid):
         return False
-    if proc.starttime is not None and current is not None and current != proc.starttime:
+    # Without a start time on both sides the PID could belong to anything: it is not ours.
+    if proc.starttime is None or current is None or current != proc.starttime:
         return False
     return True
 
@@ -166,6 +167,19 @@ def read_running(root: Path, label: str) -> RunningProcess | None:
     return proc
 
 
+def take_exited(ws: Workspace) -> RunningProcess | None:
+    """The record of `ws`'s detached process when that process has died; the record goes as it is read."""
+    path = pid_file(runtime_root(ws), ws.name)
+    if not path.is_file():
+        return None
+    proc = _load_record(path)
+    if proc is None or is_alive(proc):
+        return None
+    with contextlib.suppress(OSError):
+        path.unlink()
+    return proc
+
+
 def list_running(root: Path) -> list[RunningProcess]:
     """Return every live `RunningProcess` under `root`, pruning stale entries."""
     directory = run_dir(root)
@@ -189,7 +203,7 @@ def running_for_workspace(ws: Workspace) -> RunningProcess | None:
 
 @contextlib.contextmanager
 def launch_lock(roots: Iterable[Path]) -> Iterator[None]:
-    """Serialize `ow run -d` on every runtime root in `roots`, so check-then-spawn is atomic.
+    """Serialize detached `ow run` launches on every runtime root in `roots`, so check-then-spawn is atomic.
 
     Hold it from the "already running?" check until `start_detached` has recorded the
     process; a second launch for the same root then waits and finds it running.

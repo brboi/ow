@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import re
+import socket
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,20 +68,21 @@ def is_stack_dir(path: Path) -> bool:
 def detect_multi_workspace(path: Path) -> tuple[Path, ...] | None:
     """Return sorted child stack paths if `path` is a multi-stack workspace root, else None.
 
-    A directory is a multi-stack workspace root iff `<path>/.ow/config.toml` declares `[stacks]`
-    and at least one declared stack directory exists on disk.
+    A directory is a multi-stack workspace root iff `<path>/.ow/config.toml` declares `[stacks]`.
+    A root that has no stack yet (just made by `ow init --multi-stack`) holds an empty tuple.
     """
     try:
         resolved = path.resolve()
         if not resolved.is_dir():
             return None
-        names = config.stack_names_in_config(resolved / ".ow" / "config.toml")
-        stacks = [
+        cfg = resolved / ".ow" / "config.toml"
+        if not config.declares_stacks(cfg):
+            return None
+        return tuple(
             (resolved / name).resolve()
-            for name in names
+            for name in config.stack_names_in_config(cfg)
             if (resolved / name).is_dir()
-        ]
-        return tuple(stacks) if stacks else None
+        )
     except OSError:
         return None
 
@@ -96,39 +98,20 @@ def parent_multi_workspace(ws_root: Path) -> Path | None:
 def load_multi_workspace(
     root: Path,
     plugins: Plugins,
-    *,
-    discover_repo_plugins: bool = True,
 ) -> tuple[MultiWorkspace, tuple[Session, ...]] | None:
     """Open every stack Session under multi-stack workspace `root`."""
-    from dataclasses import replace
-
     from ow.core.session import open_session
-    from ow.core.workspace import derive_repos
 
     stack_paths = detect_multi_workspace(root)
     if not stack_paths:
         return None
     resolved_root = root.resolve()
 
-    repo_plugin_warnings: tuple[str, ...] = ()
-    if discover_repo_plugins:
-        repo_dirs = [
-            (loc.name, loc.path)
-            for stack_path in stack_paths
-            for loc in derive_repos(stack_path)
-        ]
-        plugins, repo_plugin_warnings = plugins.with_repo_plugins(repo_dirs)
-
     sessions: list[Session] = []
     workspaces: list[Workspace] = []
     for stack_path in stack_paths:
         try:
-            sess = open_session(
-                str(stack_path),
-                need_workspace=False,
-                plugins=plugins,
-                discover_repo_plugins=False,
-            )
+            sess = open_session(str(stack_path), need_workspace=False, plugins=plugins)
         except Exception:
             continue
         if sess.workspace is not None:
@@ -136,10 +119,6 @@ def load_multi_workspace(
             workspaces.append(sess.workspace)
     if not workspaces:
         return None
-    if repo_plugin_warnings and sessions:
-        sessions[0] = replace(
-            sessions[0], warnings=repo_plugin_warnings + sessions[0].warnings
-        )
     multi = MultiWorkspace(
         root=resolved_root,
         name=resolved_root.name,
@@ -164,6 +143,16 @@ def next_free_port(
         if port > 65535:
             raise UsageError(f"no free TCP port available >= {start}")
     return port
+
+
+def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
+    """Whether `host:port` is currently unbound."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((host, port))
+            return True
+        except OSError:
+            return False
 
 
 @contextlib.contextmanager
