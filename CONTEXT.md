@@ -1,8 +1,8 @@
 # ow
 
 A CLI that keeps several git repos side by side as worktrees of shared bare repos, grouped into
-workspaces. The core is plain git: Odoo, GitHub and Runbot knowledge lives in plugins, along with
-mise, editor support, shared services and sandboxing.
+workspaces. Odoo, GitHub and Runbot knowledge lives in plugins. This file defines the words the
+code, the docs and the help text use. The commands are in [docs/commands.md](docs/commands.md).
 
 ## Language
 
@@ -20,9 +20,9 @@ _Avoid_: sub-workspace, task
 How a command names the workspace or stack it acts on, by name or path: `WS` is a workspace, `WS/STACK` (`review/iap`) one of its stacks, and inside a multi-stack workspace a bare `iap` is its stack. Where a stack is accepted the help shows `WS[/STACK]`; `-w/--workspace` takes the same.
 _Avoid_: target (for a workspace)
 
-**Promotion**:
-Turning a mono-stack workspace into a multi-stack one when `ow add` or `ow init` gets a named spec (`<stack>=<spec>`): the existing worktrees move into a stack subdirectory whose name ow infers unless `--as STACK` gives it.
-_Avoid_: upgrade, migration, conversion
+**Conversion**:
+Turning a mono-stack workspace into a multi-stack one with `ow init --multi-stack --move-existing-to STACK`: the existing repos and settings move into the stack `STACK`. Nothing converts a workspace on its own.
+_Avoid_: promotion, upgrade, migration
 
 **Repo**:
 A named source of code, backed by one bare repo shared by every workspace on the machine.
@@ -68,6 +68,14 @@ _Avoid_: feature, branch spec
 The remote branch collaborators share and push to for a branch, such as `dev/18.0-voip-boi`; distinct from its base.
 _Avoid_: tracking branch, base
 
+**Inferred base**:
+The base a plugin derives from a branch's name when it has no recorded one, such as `origin/17.0` for `17.0-fix` (the Odoo plugin reads the series prefix); `ow status` marks it `(inferred)`. A recorded base wins.
+_Avoid_: guessed base, default base
+
+**Adoption**:
+What `ow rebase` does the first time it acts on a branch created outside ow: it records the branch's base, a fetch refspec and its upstream, after which the colleague guard applies.
+_Avoid_: import, migration
+
 **Orphan commits**:
 Commits reachable from a detached HEAD and from no branch nor remote-tracking ref; ow refuses to drop them without saying so.
 _Avoid_: lost commits, dangling commits
@@ -75,7 +83,7 @@ _Avoid_: lost commits, dangling commits
 ### Commands
 
 **Spec**:
-What `ow init`, `ow add`, `ow run --tmp` and `ow status` take to say what to check out or look up: `[<stack>=]<item>[,<item>...]`, where `<stack>` names the stack and each item is a PR (`enterprise#12345`), a Runbot URL, `<repo>@<ref>`, `@<base>` (e.g. `@18.0`) or a bare `<repo>`. Plugins resolve PRs and URLs.
+What `ow init`, `ow add` and `ow status` take to say what to check out or look up: `<item>[,<item>...]`. An item is a PR, a Runbot URL, `<repo>@<ref>`, `<repo>@<base>..<branch>`, `@<base>`, `@<base>..<branch>` or a bare `<repo>`. The grammar is in [docs/commands.md](docs/commands.md#specs). Plugins resolve PRs and URLs.
 _Avoid_: target, target DSL
 
 **Sister PR**:
@@ -87,12 +95,16 @@ The exact git commands a command will run in each repo, and the repos it refuses
 _Avoid_: preview, dry run
 
 **Runner**:
-The command `ow run` executes for a workspace or stack, supplied by a plugin's `ow_runner` hook, such as `odoo-bin -c odoorc` from the Odoo plugin; a stack without one is skipped.
+The command `ow run` executes for a workspace or stack: a plugin's `ow_runner` answer, such as `odoo-bin -c odoorc` from the Odoo plugin, or the shell command of the stack's `run.command` setting, which replaces it. A stack without one has nothing to run.
 _Avoid_: task, launcher
 
 **Detached run**:
-A runner started in the background by `ow run -d`, in its own session: ow records its PID under `<root>/.ow/run/` and its output under `<root>/.ow/logs/`, which `ow logs` shows and `ow stop` ends. A plugin's runner may detach itself instead.
+A runner started in the background, in its own session: what `ow run` does unless `-fg` keeps it attached. ow records its PID under `<root>/.ow/run/` and its output under `<root>/.ow/logs/`, which `ow logs` shows and `ow stop` ends. A one-shot or interactive command always stays attached.
 _Avoid_: daemon, background job
+
+**Self-detaching runner**:
+A runner that starts background services itself and returns, flagged `self_detaching`. By default ow only starts it; under `-fg` ow follows its logs and stops it when you interrupt.
+_Avoid_: daemonizing runner
 
 **Shared service**:
 A container started by `ow run` or `ow sandbox` for every workspace on the machine, not for one: `ow-postgres` and `ow-pgweb` from the `postgres` plugin, `ow-mailsink` from `mailsink`. They outlive the run until `ow stop --services`; plugins reach them through the `database_service` and `smtp_service` hooks.
@@ -101,16 +113,8 @@ _Avoid_: stack service, compose stack
 ### Extension
 
 **Plugin**:
-A unit outside the core that contributes settings, generated files, spec resolution, status, runners, known repos and diagnostics, and reacts to what happens in a workspace. Ten are built in.
+A built-in unit outside the core that contributes settings, generated files, spec resolution, status, runners, known repos and diagnostics, and reacts to what happens in a workspace. The built-in ones are listed in [docs/plugins.md](docs/plugins.md#built-in-plugins).
 _Avoid_: extension, module, template
-
-**In-repo plugin**:
-A plugin shipped inside one of a workspace's repos (`[tool.ow] plugin` in its `pyproject.toml`, else `ow_plugin.py` at its root), loaded after the built-ins once trusted. It is not installed with pip.
-_Avoid_: external plugin, addon
-
-**Trust**:
-Permission, given with `ow trust`, for in-repo plugin code to run, granted to a location, not to content: a plugin file, or a directory and everything beneath it, including code that arrives later.
-_Avoid_: approval, allowlist, signature
 
 **Generated file**:
 A file a plugin contributes to a workspace and ow writes, rewritten only while nobody has edited it since ow last wrote it.
