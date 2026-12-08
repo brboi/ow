@@ -4,6 +4,8 @@ All notable changes to ow. The format follows [Keep a Changelog](https://keepach
 
 ## Unreleased
 
+## 3.0.0b2
+
 ### Added
 
 - `OW_DB_CONTAINER_NETWORK`, `OW_DB_CONTAINER_HOST` and `OW_DB_CONTAINER_PORT`: how a container reaches the shared PostgreSQL on the `ow-net` network (`ow-postgres:5432`), with no route through the host. `DatabaseService` has a `container` field for it ([`ow run`](docs/commands.md#ow-run)).
