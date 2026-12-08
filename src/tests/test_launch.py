@@ -13,7 +13,7 @@ from ow.core import launch
 from ow.core.launch import configured_runner, ow_env, run_args, stack_url, stop_timeout
 from ow.core.plugins import PluginError, Plugins, StackInfo, hookimpl, load_plugins
 from ow.core.workspace import Workspace
-from ow.specs.services import DatabaseService, SmtpService
+from ow.specs.services import ContainerAddress, DatabaseService, SmtpService
 from tests.conftest import add_repo, init_stacks
 
 
@@ -129,7 +129,15 @@ def test_stop_timeout_falls_back_to_ten_seconds_when_invalid(tmp_path, settings,
 
 
 def test_ow_env_of_a_mono_stack_workspace_exports_what_is_known(tmp_path, no_engine):
-    db = DatabaseService(host="localhost", port=5433, user="odoo", password="pw", admin_user="postgres", admin_password="root")
+    db = DatabaseService(
+        host="localhost",
+        port=5433,
+        user="odoo",
+        password="pw",
+        admin_user="postgres",
+        admin_password="root",
+        container=ContainerAddress(network="ow-net", host="ow-postgres", port=5432),
+    )
     smtp = SmtpService(host="localhost", port=1025)
     ws = _ws(tmp_path / "voip", name="voip")
 
@@ -144,6 +152,9 @@ def test_ow_env_of_a_mono_stack_workspace_exports_what_is_known(tmp_path, no_eng
         "OW_DB_PASSWORD": "pw",
         "OW_DB_ADMIN_USER": "postgres",
         "OW_DB_ADMIN_PASSWORD": "root",
+        "OW_DB_CONTAINER_NETWORK": "ow-net",
+        "OW_DB_CONTAINER_HOST": "ow-postgres",
+        "OW_DB_CONTAINER_PORT": "5432",
         "OW_SMTP_HOST": "localhost",
         "OW_SMTP_PORT": "1025",
     }

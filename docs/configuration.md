@@ -209,7 +209,7 @@ Without `postgres.enabled = false`, ow starts `ow-postgres` next to yours (on `5
 
 ### Security: Postgres
 
-`postgres.bind_address` defaults to `0.0.0.0`. The container publishes Postgres on every interface, because containers such as the Wazo stack of `voip` reach it through `host.docker.internal`. Any machine that can reach your host on that port can log in as the `odoo` role with `postgres.password`, which is `odoo` unless you changed it. That role is `CREATEDB` and owns the Odoo databases. This is a deliberate decision for 3.0.
+`postgres.bind_address` defaults to `0.0.0.0`. The container publishes Postgres on every interface, for containers that reach it through the host (`host.docker.internal`). A container attached to the `ow-net` network reaches it as `ow-postgres:5432` instead, with no route through the host: `ow run` and `ow exec` give that address as `OW_DB_CONTAINER_*` ([`ow run`](commands.md#ow-run)). Rootless podman, for one, does not let a container of a bridge network reach the host without extra configuration. Any machine that can reach your host on that port can log in as the `odoo` role with `postgres.password`, which is `odoo` unless you changed it. That role is `CREATEDB` and owns the Odoo databases. This is a deliberate decision for 3.0.
 
 To restrict it, bind to loopback, change the password, or both:
 

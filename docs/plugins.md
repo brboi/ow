@@ -179,7 +179,8 @@ Exported by `ow.plugin_api`. All are immutable dataclasses with **keyword-only**
 | `PythonEnvironment` | `env = {}`, `env_paths = {}`, `path = ()`, `python = None` (supported `((min major, minor), (max major, minor))`), `venv_key = None`, `requirements = ()`, `postinstall = ()`, `aliases = {}` |
 | `EditorContribution` | `launches = ()`, `language_servers = {}`, `excludes = ()`, `python = None` |
 | `DebugLaunch` | `name`, `program: Path`, `args`, `cwd: Path`, `env` |
-| `DatabaseService` | `host`, `port`, `user`, `password`, `web_url = None`, `drop = None` (callable dropping a database), `admin_user = ""`, `admin_password = ""` |
+| `DatabaseService` | `host`, `port`, `user`, `password`, `web_url = None`, `drop = None` (callable dropping a database), `admin_user = ""`, `admin_password = ""`, `container = None` (a `ContainerAddress`) |
+| `ContainerAddress` | `network`, `host`, `port`: how a container attached to `network` reaches a service that runs in a container |
 | `SmtpService` | `host`, `port`, `web_url = None` |
 | `WorkspaceVenv` | `python_version`, `path`, `diagnostics = ()`. `is_local(ws)` |
 

@@ -4,6 +4,10 @@ All notable changes to ow. The format follows [Keep a Changelog](https://keepach
 
 ## Unreleased
 
+### Added
+
+- `OW_DB_CONTAINER_NETWORK`, `OW_DB_CONTAINER_HOST` and `OW_DB_CONTAINER_PORT`: how a container reaches the shared PostgreSQL on the `ow-net` network (`ow-postgres:5432`), with no route through the host. `DatabaseService` has a `container` field for it ([`ow run`](docs/commands.md#ow-run)).
+
 ## 3.0.0b1
 
 ow 3.0 is a rewrite of ow 2.x around a generic worktree core, a Workspace + Stack model and plugins. **Read [Migrating to 3.0](docs/migrating-to-3.0.md) first.** It lists what to run, what to delete and what to script differently.
