@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ow.core import container_engine, paths
 from ow.core.workspace import Workspace
+from ow.plugin_api import ContainerAddress
 from ow.plugins import _containers as containers
 from ow.plugins import mailsink, postgres
 from tests.conftest import add_repo, init_workspace
@@ -437,6 +438,8 @@ def test_database_service_exposes_admin_credentials(monkeypatch):
     assert svc.admin_user == "postgres"
     assert svc.admin_password == _state_password()
     assert svc.admin_password != svc.password
+    # Containers on ow-net reach the server by its name and its own port, whatever host port it publishes.
+    assert svc.container == ContainerAddress(network="ow-net", host="ow-postgres", port=5432)
 
 
 def test_detect_container_engine_names_the_engine_even_when_configured_with_a_path(monkeypatch, tmp_path):

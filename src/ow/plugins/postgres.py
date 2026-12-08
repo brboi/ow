@@ -15,6 +15,7 @@ from ow.core import config
 from ow.core.fs import atomic_write, sidecar_lock
 from ow.core.paths import state_dir
 from ow.plugin_api import (
+    ContainerAddress,
     DatabaseService,
     RepoFacts,
     SandboxMounts,
@@ -50,7 +51,8 @@ _SETTINGS = (
         default="0.0.0.0",
         help=(
             "Host address to bind PostgreSQL on. The default 0.0.0.0 exposes the server to the whole LAN "
-            "(needed so containers reach it via host.docker.internal; the `postgres` superuser password is "
+            "(needed by containers that reach it through the host, via host.docker.internal; containers on the "
+            "ow-net network reach it as ow-postgres:5432 without it. The `postgres` superuser password is "
             "random, but the Odoo role uses postgres.password); use 127.0.0.1 for loopback only"
         ),
     ),
@@ -155,6 +157,7 @@ def database_service(ws: Workspace) -> DatabaseService | None:
         drop=lambda db_name, _eng=engine: drop_database(_eng, db_name),
         admin_user=_PG_ADMIN_USER,
         admin_password=_admin_password(),
+        container=ContainerAddress(network=_NETWORK, host=_PG_CONTAINER, port=5432),
     )
 
 

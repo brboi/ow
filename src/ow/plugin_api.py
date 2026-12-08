@@ -33,7 +33,7 @@ from ow.core.workspace import Repo, Workspace
 from ow.errors import PluginError, UsageError
 from ow.specs.editors import DebugLaunch, EditorContribution
 from ow.specs.python_env import PythonEnvironment, WorkspaceVenv, resolve_workspace_python, workspace_venv
-from ow.specs.services import DatabaseService, SmtpService
+from ow.specs.services import ContainerAddress, DatabaseService, SmtpService
 
 
 def resolve_stack_python(ws: Workspace, answers: Answers) -> Path | None:
@@ -49,6 +49,7 @@ def resolve_stack_python(ws: Workspace, answers: Answers) -> Path | None:
 
 __all__ = [
     "Answers",
+    "ContainerAddress",
     "DatabaseService",
     "DebugLaunch",
     "Diagnostic",

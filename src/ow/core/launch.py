@@ -100,6 +100,12 @@ def ow_env(ws: Workspace, plugins: Plugins, *, root: Path | None = None) -> dict
             env["OW_DB_ADMIN_USER"] = db.admin_user
         if db.admin_password:
             env["OW_DB_ADMIN_PASSWORD"] = db.admin_password
+        if db.container is not None:
+            env.update(
+                OW_DB_CONTAINER_NETWORK=db.container.network,
+                OW_DB_CONTAINER_HOST=db.container.host,
+                OW_DB_CONTAINER_PORT=str(db.container.port),
+            )
     smtp = next((a for a in answers("smtp_service") if isinstance(a, SmtpService)), None)
     if smtp is not None:
         env.update(OW_SMTP_HOST=smtp.host, OW_SMTP_PORT=str(smtp.port))
